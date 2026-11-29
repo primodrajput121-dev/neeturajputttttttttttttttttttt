@@ -46,14 +46,14 @@
             <button type="button" id="htmlModeBtn" class="mode">HTML</button>
           </div>
         </div>
-        <textarea id="body" class="message-body" rows="9" required placeholder="{Hi|Hello|Hey} {{name}},&#10;&#10;Write a short, conversational message here without spam words..."></textarea>
+        <textarea id="body" class="message-body" rows="9" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a short, conversational message here without spam words..."></textarea>
         <input id="isHtml" type="checkbox" hidden>
 
         <div class="info-strip">
           <span class="shuffle">⇄</span>
           <div>
             <strong>Inbox Deliverability &amp; Spintax</strong>
-            <small>Use <code>{Hi|Hello|Hey}</code> for dynamic variations and <code>{{name}}</code>, <code>{{email}}</code>, <code>{{ref_code}}</code> for personalization. Avoid spam words like FREE, BUY NOW, or URGENT.</small>
+            <small>{% raw %}Use <code>{Hi|Hello|Hey}</code> for dynamic variations and <code>{{name}}</code>, <code>{{email}}</code>, <code>{{ref_code}}</code> for personalization. Avoid spam words like FREE, BUY NOW, or URGENT.{% endraw %}</small>
           </div>
         </div>
 
