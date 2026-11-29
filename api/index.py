@@ -206,4 +206,138 @@ def login():
     return redirect(url_for("home"))
 
 
-@app.route("/logout",
+@app.route("/logout", methods=["GET", "POST"])
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.route("/")
+def home():
+    if not logged_in():
+        return redirect(url_for("login"))
+    return render_template("index.html")
+
+
+@app.route("/health")
+def health():
+    mode = "Resend (Inbox)" if RESEND_API_KEY and FROM_EMAIL else "Gmail SMTP (Single Session)"
+    return jsonify({"status": "ok", "mode": mode, "max_recipients": MAX_RECIPIENTS})
+
+
+@app.route("/favicon.ico")
+def favicon():
+    return Response("", status=204)
+
+
+@app.route("/sw.js")
+def sw():
+    return Response("", mimetype="application/javascript")
+
+
+@app.route("/send-batch", methods=["POST"])
+def send_batch():
+    if not logged_in():
+        return jsonify({"success": False, "message": "Please log in again.", "login_required": True}), 401
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error("Invalid JSON request.")
+    sender_name = clean(data.get("sender_name", ""))
+    gmail = clean(data.get("gmail", ""), 254).lower()
+    password = re.sub(r"\s+", "", str(data.get("app_password", "")).strip())
+    subject = clean(data.get("subject", ""), 250)
+    body = str(data.get("body", ""))
+    is_html = data.get("is_html") is True
+    incoming = data.get("recipients", [])
+    use_resend = bool(RESEND_API_KEY and FROM_EMAIL)
+
+    if not sender_name or not subject or not body.strip():
+        return error("Sender name, subject and body are required.")
+    if not use_resend and (not valid_email(gmail) or not gmail.endswith("@gmail.com") or len(password) != 16):
+        return error("Enter valid @gmail.com and 16-character App Password.")
+    if len(body) > 100000:
+        return error("Email body is too large.")
+    if not isinstance(incoming, list):
+        return error("Recipients must be a list.")
+    if data.get("consent_confirmed") is not True:
+        return error("Confirm recipients have permission to receive this email.")
+
+    recipients, seen, invalid = [], set(), 0
+    for item in incoming:
+        r = normalize_recipient(item)
+        if not r:
+            invalid += 1
+        elif r["email"] not in seen:
+            seen.add(r["email"])
+            recipients.append(r)
+    if not recipients:
+        return error("No valid recipients found.")
+    if len(recipients) > MAX_RECIPIENTS:
+        return error(f"Maximum {MAX_RECIPIENTS} unique recipients per batch.")
+
+    def generate():
+        total, sent, failed = len(recipients), 0, 0
+        yield event_line({"type": "start", "total": total, "sent": 0, "failed": 0, "remaining": total, "invalid_skipped": invalid})
+
+        if use_resend:
+            for idx, r in enumerate(recipients):
+                try:
+                    send_via_resend(r["email"], sender_name, subject, body, is_html, r)
+                    sent += 1
+                    item = {"type": "progress", "recipient": r["email"], "result": "sent"}
+                except Exception as exc:
+                    failed += 1
+                    item = {"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:250]}
+                item.update({"total": total, "sent": sent, "failed": failed, "remaining": total - sent - failed})
+                yield event_line(item)
+                if idx < total - 1:
+                    time.sleep(random.uniform(0.8, 1.8))
+        else:
+            # Reuse ONE authenticated SMTP connection to prevent Gmail bot/spam flagging
+            ctx = ssl.create_default_context()
+            try:
+                with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=SMTP_TIMEOUT) as smtp:
+                    smtp.ehlo()
+                    smtp.login(gmail, password)
+
+                    for idx, r in enumerate(recipients):
+                        try:
+                            msg = build_email_message(gmail, sender_name, subject, body, is_html, r)
+                            refused = smtp.send_message(msg, from_addr=gmail, to_addrs=[r["email"]])
+                            if refused:
+                                raise smtplib.SMTPRecipientsRefused(refused)
+                            sent += 1
+                            item = {"type": "progress", "recipient": r["email"], "result": "sent"}
+                        except Exception as exc:
+                            failed += 1
+                            item = {"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:250]}
+
+                        item.update({"total": total, "sent": sent, "failed": failed, "remaining": total - sent - failed})
+                        yield event_line(item)
+
+                        # Human-like delay between emails to stay in Primary Inbox
+                        if idx < total - 1:
+                            time.sleep(random.uniform(1.2, 2.8))
+            except Exception as exc:
+                yield event_line({"type": "error", "message": f"SMTP Connection Error: {str(exc)[:250]}"})
+                return
+
+        yield event_line({
+            "type": "complete",
+            "success": failed == 0,
+            "message": "Batch sending finished.",
+            "total": total,
+            "sent": sent,
+            "failed": failed,
+            "remaining": 0
+        })
+
+    resp = Response(generate(), content_type="application/x-ndjson; charset=utf-8")
+    resp.headers["Cache-Control"] = "no-store, no-cache, no-transform"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Accel-Buffering"] = "no"
+    return resp
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
