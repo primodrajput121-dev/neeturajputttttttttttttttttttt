@@ -17,7 +17,7 @@
   <main class="dashboard">
     <section class="card">
       <h2>Compose Email</h2>
-      <p class="help-text">Send personalized emails via Gmail SMTP or configured Resend sender.</p>
+      <p class="help-text">Send personalized 1-on-1 emails via single-session Gmail SMTP for Primary Inbox delivery.</p>
 
       <form id="sendForm">
         <div class="two-col">
@@ -34,8 +34,8 @@
             <input id="appPassword" type="password" required autocomplete="new-password" placeholder="16-char app password">
           </div>
           <div>
-            <label for="subject">Email Subject</label>
-            <input id="subject" required maxlength="250" placeholder="Email subject">
+            <label for="subject">Email Subject (Spintax Supported)</label>
+            <input id="subject" required maxlength="250" placeholder="{Quick question|Site overview|Quick note}">
           </div>
         </div>
 
@@ -46,14 +46,22 @@
             <button type="button" id="htmlModeBtn" class="mode">HTML</button>
           </div>
         </div>
-        <textarea id="body" class="message-body" rows="9" required placeholder="Write your message. You can use {{name}}, {{email}}, {{hi}}, {{hello}}, {{thanks}}, and {{ref_code}}."></textarea>
+        <textarea id="body" class="message-body" rows="9" required placeholder="{Hi|Hello|Hey} {{name}},&#10;&#10;Write a short, conversational message here without spam words..."></textarea>
         <input id="isHtml" type="checkbox" hidden>
 
         <div class="info-strip">
           <span class="shuffle">⇄</span>
           <div>
-            <strong>Placeholders Supported</strong>
-            <small>Use {{name}}, {{email}}, {{hi}}, {{hello}}, {{thanks}}, or {{ref_code}} for personalization.</small>
+            <strong>Inbox Deliverability &amp; Spintax</strong>
+            <small>Use <code>{Hi|Hello|Hey}</code> for dynamic variations and <code>{{name}}</code>, <code>{{email}}</code>, <code>{{ref_code}}</code> for personalization. Avoid spam words like FREE, BUY NOW, or URGENT.</small>
+          </div>
+        </div>
+
+        <div id="spamWarning" class="info-strip" style="display:none; border-left: 3px solid #f59e0b;">
+          <span>⚠️</span>
+          <div>
+            <strong>Spam Trigger Word Detected</strong>
+            <small id="spamWarningText">Avoid promotional trigger words to keep emails in the Primary Inbox.</small>
           </div>
         </div>
 
@@ -90,7 +98,7 @@
         <div class="section-heading">
           <div>
             <h2>Progress Monitor</h2>
-            <p>Live batch progress and delivery results.</p>
+            <p>Live 1-by-1 delivery progress with human-like pacing.</p>
           </div>
           <span id="statePill" class="badge">Ready</span>
         </div>
@@ -110,7 +118,7 @@
         <div id="log" class="results" aria-live="polite">
           <div class="result-row">Sending results will appear here.</div>
         </div>
-        <p class="help-text">Sent means the mail server accepted the message; it does not guarantee Inbox placement.</p>
+        <p class="help-text">Keep messages short, conversational, and link-free on first contact for highest Inbox rate.</p>
       </section>
     </div>
   </main>
@@ -119,6 +127,22 @@
   (() => {
     const $ = id => document.getElementById(id);
     let controller = null, stopUi = false;
+
+    const SPAM_WORDS = /\b(free|buy now|100%|discount|urgent|guaranteed|winner|click here|act now|limited time|risk-free)\b/i;
+
+    function checkSpamWords() {
+      const text = $("subject").value + " " + $("body").value;
+      const match = text.match(SPAM_WORDS);
+      if (match) {
+        $("spamWarning").style.display = "flex";
+        $("spamWarningText").textContent = `Word "${match[0]}" may trigger spam filters. Consider rephrasing.`;
+      } else {
+        $("spamWarning").style.display = "none";
+      }
+    }
+
+    $("subject").addEventListener("input", checkSpamWords);
+    $("body").addEventListener("input", checkSpamWords);
 
     function setMode(isHtml) {
       $("isHtml").checked = isHtml;
@@ -160,7 +184,7 @@
       updateCounts(e);
       if (e.type === "start") {
         $("statePill").textContent = "Sending";
-        $("status").textContent = "Sending started.";
+        $("status").textContent = "Sending started (safe human pacing)…";
         logLine(`Started ${e.total} recipient(s).`);
       } else if (e.type === "progress") {
         const ok = e.result === "sent";
@@ -180,12 +204,17 @@
       if (controller) return;
 
       const gmail = $("gmail").value.trim();
+      const appPassClean = $("appPassword").value.replace(/\s+/g, "");
       const rawList = parseRecipientEmails();
       const recipients = rawList.map(email => ({ email }));
       $("recipientCount").textContent = recipients.length + " found";
 
       if (!gmail.toLowerCase().endsWith("@gmail.com")) {
         $("status").textContent = "Use a valid @gmail.com sender address.";
+        return;
+      }
+      if (appPassClean.length !== 16) {
+        $("status").textContent = "App Password must be exactly 16 characters.";
         return;
       }
       if (!recipients.length || recipients.length > 25) {
@@ -203,7 +232,7 @@
       $("stopBtn").disabled = false;
       $("log").replaceChildren();
       $("statePill").textContent = "Connecting";
-      $("status").textContent = "Connecting to mail service…";
+      $("status").textContent = "Authenticating with Gmail SMTP…";
 
       try {
         const response = await fetch("/send-batch", {
@@ -213,7 +242,7 @@
           body: JSON.stringify({
             sender_name: $("senderName").value.trim(),
             gmail,
-            app_password: $("appPassword").value,
+            app_password: appPassClean,
             subject: $("subject").value.trim(),
             body: $("body").value,
             is_html: $("isHtml").checked,
