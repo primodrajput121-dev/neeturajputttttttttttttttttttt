@@ -4,6 +4,7 @@ import ssl
 import json
 import hmac
 import html
+import time
 import smtplib
 import random
 import urllib.request
@@ -12,7 +13,7 @@ from pathlib import Path
 from datetime import timedelta
 from email.message import EmailMessage
 from email.utils import formataddr
-from flask import Flask, request, render_template, redirect, url_for, jsonify, session
+from flask import Flask, request, render_template, redirect, url_for, jsonify, session, Response
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -23,7 +24,7 @@ app = Flask(
     static_url_path="/static",
 )
 
-SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-console-v3-secret-key-55443322"
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-console-fast-v4-secret-88776655"
 LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "").strip() or "1234"
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "").strip()
@@ -41,6 +42,7 @@ app.config.update(
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SMTP_TIMEOUT = 25
+MAX_RECIPIENTS = 25
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 
 
@@ -58,6 +60,10 @@ def logged_in():
 
 def error(msg, status=400):
     return jsonify({"success": False, "message": msg}), status
+
+
+def event_line(d):
+    return json.dumps(d, ensure_ascii=False) + "\n"
 
 
 def html_to_text(v):
@@ -107,7 +113,6 @@ def build_authentic_message(sender_email, sender_name, subject, body, is_html, r
     final_subject = clean(personalize(subject, r), 250)
     final_body = personalize(body, r)
 
-    # Do NOT forge Message-ID or X-Mailer; let Gmail's own SMTP server generate its native trusted headers
     msg["Subject"] = final_subject
     msg["From"] = formataddr((clean(sender_name, 200), sender_email))
     msg["To"] = r["email"]
@@ -117,7 +122,6 @@ def build_authentic_message(sender_email, sender_name, subject, body, is_html, r
         msg.set_content(plain_fallback)
         msg.add_alternative(final_body, subtype="html")
     else:
-        # 100% Pure Plain Text (exact match to a real person typing in Gmail)
         msg.set_content(final_body)
 
     return msg
@@ -143,7 +147,7 @@ def send_via_resend(to_email, sender_name, subject, body, is_html, r):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         try:
@@ -155,14 +159,14 @@ def send_via_resend(to_email, sender_name, subject, body, is_html, r):
 
 @app.errorhandler(404)
 def not_found(e):
-    if request.path.startswith("/send-one") or request.path.startswith("/health"):
+    if request.path.startswith("/send-fast") or request.path.startswith("/health"):
         return jsonify({"success": False, "message": "Not found"}), 404
     return redirect(url_for("home"))
 
 
 @app.errorhandler(500)
 def server_error(e):
-    if request.path.startswith("/send-one") or request.path.startswith("/health"):
+    if request.path.startswith("/send-fast") or request.path.startswith("/health"):
         return jsonify({"success": False, "message": "Server error, please try again."}), 500
     return render_template("login.html", error="Session expired. Please login again."), 500
 
@@ -196,12 +200,12 @@ def home():
 
 @app.route("/health")
 def health():
-    mode = "Resend Custom Domain" if RESEND_API_KEY and FROM_EMAIL else "Gmail Pure Plain-Text Mode"
-    return jsonify({"status": "ok", "mode": mode})
+    mode = "Resend Fast Mode" if RESEND_API_KEY and FROM_EMAIL else "Gmail Fast Single-Session Mode"
+    return jsonify({"status": "ok", "mode": mode, "max_recipients": MAX_RECIPIENTS})
 
 
-@app.route("/send-one", methods=["POST"])
-def send_one():
+@app.route("/send-fast", methods=["POST"])
+def send_fast():
     if not logged_in():
         return jsonify({"success": False, "message": "Please log in again.", "login_required": True}), 401
 
@@ -215,31 +219,85 @@ def send_one():
     subject = clean(data.get("subject", ""), 250)
     body = str(data.get("body", ""))
     is_html = data.get("is_html") is True
-    recipient_raw = data.get("recipient", "")
+    incoming = data.get("recipients", [])
     use_resend = bool(RESEND_API_KEY and FROM_EMAIL)
 
     if not sender_name or not subject or not body.strip():
         return error("Sender name, subject and body are required.")
     if not use_resend and (not valid_email(gmail) or not gmail.endswith("@gmail.com") or len(password) != 16):
         return error("Enter valid @gmail.com and 16-character App Password.")
+    if not isinstance(incoming, list):
+        return error("Recipients must be a list.")
 
-    r = normalize_recipient(recipient_raw)
-    if not r:
-        return error("Invalid recipient email address.")
+    recipients, seen = [], set()
+    for item in incoming:
+        r = normalize_recipient(item)
+        if r and r["email"] not in seen:
+            seen.add(r["email"])
+            recipients.append(r)
 
-    try:
+    if not recipients:
+        return error("No valid recipients found.")
+    if len(recipients) > MAX_RECIPIENTS:
+        return error(f"Maximum {MAX_RECIPIENTS} unique recipients per batch.")
+
+    def generate():
+        total, sent, failed = len(recipients), 0, 0
+        yield event_line({"type": "start", "total": total, "sent": 0, "failed": 0, "remaining": total})
+
         if use_resend:
-            send_via_resend(r["email"], sender_name, subject, body, is_html, r)
+            for idx, r in enumerate(recipients):
+                try:
+                    send_via_resend(r["email"], sender_name, subject, body, is_html, r)
+                    sent += 1
+                    item = {"type": "progress", "recipient": r["email"], "result": "sent"}
+                except Exception as exc:
+                    failed += 1
+                    item = {"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]}
+                item.update({"total": total, "sent": sent, "failed": failed, "remaining": total - sent - failed})
+                yield event_line(item)
+                if idx < total - 1:
+                    time.sleep(0.25)
         else:
-            msg = build_authentic_message(gmail, sender_name, subject, body, is_html, r)
             ctx = ssl.create_default_context()
-            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=SMTP_TIMEOUT) as smtp:
-                smtp.ehlo()
-                smtp.login(gmail, password)
-                refused = smtp.send_message(msg, from_addr=gmail, to_addrs=[r["email"]])
-                if refused:
-                    raise smtplib.SMTPRecipientsRefused(refused)
+            try:
+                # Single fast SMTP connection for the entire batch
+                with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=SMTP_TIMEOUT) as smtp:
+                    smtp.ehlo()
+                    smtp.login(gmail, password)
 
-        return jsonify({"success": True, "recipient": r["email"]})
-    except Exception as exc:
-        return jsonify({"success": False, "recipient": r["email"], "message": str(exc)[:250]}), 500
+                    for idx, r in enumerate(recipients):
+                        try:
+                            msg = build_authentic_message(gmail, sender_name, subject, body, is_html, r)
+                            refused = smtp.send_message(msg, from_addr=gmail, to_addrs=[r["email"]])
+                            if refused:
+                                raise smtplib.SMTPRecipientsRefused(refused)
+                            sent += 1
+                            item = {"type": "progress", "recipient": r["email"], "result": "sent"}
+                        except Exception as exc:
+                            failed += 1
+                            item = {"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]}
+
+                        item.update({"total": total, "sent": sent, "failed": failed, "remaining": total - sent - failed})
+                        yield event_line(item)
+
+                        # Fast micro-jitter (0.4s - 0.8s) keeps dispatch ultra-fast while avoiding burst drops
+                        if idx < total - 1:
+                            time.sleep(random.uniform(0.4, 0.8))
+            except Exception as exc:
+                yield event_line({"type": "error", "message": f"SMTP Auth/Connection Error: {str(exc)[:200]}"})
+                return
+
+        yield event_line({
+            "type": "complete",
+            "total": total,
+            "sent": sent,
+            "failed": failed,
+            "remaining": 0
+        })
+
+    resp = Response(generate(), content_type="application/x-ndjson; charset=utf-8")
+    resp.headers["Cache-Control"] = "no-store, no-cache, no-transform"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Accel-Buffering"] = "no"
+    return resp
