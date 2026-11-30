@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>InboxFlow — Fast Direct Mail Console</title>
+  <title>InboxFlow — Primary Inbox Console</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -46,8 +46,8 @@
       font-size: 1.15rem;
     }
     .brand-badge {
-      background: #38bdf8;
-      color: #0c4a6e;
+      background: #10b981;
+      color: #064e3b;
       font-size: 0.7rem;
       font-weight: 700;
       padding: 0.15rem 0.55rem;
@@ -246,7 +246,7 @@
       height: 100%;
       width: 0%;
       background: linear-gradient(90deg, #2563eb, #10b981);
-      transition: width 0.2s ease;
+      transition: width 0.25s ease;
     }
     .status-line {
       font-size: 0.85rem;
@@ -272,8 +272,8 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span>⚡ InboxFlow Turbo</span>
-      <span class="brand-badge">Fast Single-Session</span>
+      <span>✉️ InboxFlow</span>
+      <span class="brand-badge">Primary Inbox Safe</span>
     </div>
     <form action="{{ url_for('logout') }}" method="post">
       <button class="logout-btn" type="submit">Log out</button>
@@ -285,7 +285,7 @@
       <div class="card-header">
         <div>
           <h2>Compose 1-on-1 Message</h2>
-          <p>High-speed single-session SMTP stream with Pure Plain-Text Inbox optimization.</p>
+          <p>Balanced human pacing (3–5s) + Pure Plain Text for maximum Primary Inbox landing.</p>
         </div>
       </div>
 
@@ -317,12 +317,12 @@
               <button type="button" id="htmlModeBtn" class="mode-btn">HTML</button>
             </div>
           </div>
-          <textarea id="body" rows="8" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a short, human message here."></textarea>
+          <textarea id="body" rows="8" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a short, conversational message here without links on the first email."></textarea>
           <input id="isHtml" type="checkbox" hidden>
         </div>
 
         <div class="tip-box">
-          {% raw %}<strong>Fast Inbox Tip:</strong> Use <code>{Hi|Hello|Hey} {{name}}</code> so every email has unique text even at high speed. Avoid putting URLs/links in cold first emails.{% endraw %}
+          {% raw %}<strong>Primary Inbox Formula:</strong> Use <code>{Hi|Hello|Hey} {{name}}</code>, keep <b>Pure Plain Text</b> selected, and avoid links/URLs on first contact.{% endraw %}
         </div>
 
         <div id="spamWarning" class="warn-box">
@@ -334,10 +334,10 @@
           <span>I confirm these recipients opted in to receive this message.</span>
         </label>
 
-        <div class="status-line" id="status">Ready for fast dispatch.</div>
+        <div class="status-line" id="status">Ready to send safely.</div>
 
         <div class="btn-row">
-          <button id="sendBtn" class="btn btn-primary" type="submit">⚡ Send All Fast</button>
+          <button id="sendBtn" class="btn btn-primary" type="submit">Send to Primary Inbox</button>
           <button id="stopBtn" class="btn btn-stop" type="button" disabled>Stop</button>
         </div>
       </form>
@@ -348,7 +348,7 @@
         <div class="card-header">
           <div>
             <h2>Recipients</h2>
-            <p>Up to 25 emails per batch (comma or line separated).</p>
+            <p>Up to 20 emails per batch (comma or line separated).</p>
           </div>
           <span id="recipientCount" class="pill">0 found</span>
         </div>
@@ -361,7 +361,7 @@
         <div class="card-header">
           <div>
             <h2>Live Delivery Monitor</h2>
-            <p>Single-session stream (~0.5s/email)</p>
+            <p>Safe single-session stream</p>
           </div>
           <span id="statePill" class="pill">Idle</span>
         </div>
@@ -447,8 +447,8 @@
       updateCounts(e);
       if (e.type === "start") {
         $("statePill").textContent = "Sending";
-        $("status").textContent = `Fast streaming ${e.total} email(s)...`;
-        logLine(`Turbo batch started for ${e.total} recipient(s).`);
+        $("status").textContent = `Sending ${e.total} email(s) with Inbox-safe pacing...`;
+        logLine(`Started Inbox-safe batch for ${e.total} recipient(s).`);
       } else if (e.type === "progress") {
         const ok = e.result === "sent";
         logLine(`${ok ? "DELIVERED" : "FAILED"} -> ${e.recipient}${e.error ? " (" + e.error + ")" : ""}`, ok ? "sent" : "failed");
@@ -479,8 +479,8 @@
         $("status").textContent = "App Password must be exactly 16 characters.";
         return;
       }
-      if (!recipients.length || recipients.length > 25) {
-        $("status").textContent = "Enter between 1 and 25 unique recipients.";
+      if (!recipients.length || recipients.length > 20) {
+        $("status").textContent = "Enter between 1 and 20 unique recipients.";
         return;
       }
 
@@ -489,10 +489,10 @@
       $("stopBtn").disabled = false;
       $("log").replaceChildren();
       $("statePill").textContent = "Connecting";
-      $("status").textContent = "Opening fast Gmail SMTP session...";
+      $("status").textContent = "Authenticating Gmail SMTP session...";
 
       try {
-        const response = await fetch("/send-fast", {
+        const response = await fetch("/send-inbox", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: controller.signal,
