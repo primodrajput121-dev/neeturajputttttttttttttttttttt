@@ -44,7 +44,6 @@
       gap: 0.65rem;
       font-weight: 700;
       font-size: 1.15rem;
-      letter-spacing: -0.02em;
     }
     .brand-badge {
       background: #10b981;
@@ -64,7 +63,6 @@
       font-size: 0.85rem;
       font-weight: 600;
       cursor: pointer;
-      transition: all 0.2s;
     }
     .logout-btn:hover { background: #ef4444; border-color: #ef4444; }
 
@@ -122,7 +120,6 @@
       font-size: 0.95rem;
       color: var(--text);
       background: #f8fafc;
-      transition: all 0.2s;
     }
     input:focus, textarea:focus {
       outline: none;
@@ -161,12 +158,12 @@
     }
 
     .tip-box {
-      background: #eff6ff;
-      border: 1px solid #bfdbfe;
+      background: #f0fdf4;
+      border: 1px solid #bbf7d0;
       border-radius: 10px;
       padding: 0.75rem 1rem;
       font-size: 0.82rem;
-      color: #1e40af;
+      color: #166534;
       margin-bottom: 1rem;
     }
     .warn-box {
@@ -202,7 +199,6 @@
       font-size: 0.95rem;
       font-weight: 600;
       cursor: pointer;
-      transition: all 0.2s;
     }
     .btn-primary { background: var(--primary); color: #fff; }
     .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
@@ -277,7 +273,7 @@
   <header class="topbar">
     <div class="brand">
       <span>✉️ InboxFlow</span>
-      <span class="brand-badge">Primary Inbox Mode</span>
+      <span class="brand-badge">Pure Plain-Text Mode</span>
     </div>
     <form action="{{ url_for('logout') }}" method="post">
       <button class="logout-btn" type="submit">Log out</button>
@@ -289,7 +285,7 @@
       <div class="card-header">
         <div>
           <h2>Compose 1-on-1 Message</h2>
-          <p>Clean formatting and human-paced sending for Gmail Primary Inbox placement.</p>
+          <p>Zero-HTML pure plain-text delivery with human pacing for Primary Inbox placement.</p>
         </div>
       </div>
 
@@ -317,20 +313,20 @@
           <div class="toolbar">
             <label for="body">Message Content</label>
             <div class="mode-pills">
-              <button type="button" id="textModeBtn" class="mode-btn active">Clean Text + Smart Links</button>
-              <button type="button" id="htmlModeBtn" class="mode-btn">Raw HTML</button>
+              <button type="button" id="textModeBtn" class="mode-btn active">Pure Plain Text (Best for Inbox)</button>
+              <button type="button" id="htmlModeBtn" class="mode-btn">HTML</button>
             </div>
           </div>
-          <textarea id="body" rows="8" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a natural, conversational email here. Any link like https://example.com will be automatically styled cleanly for Primary Inbox delivery."></textarea>
+          <textarea id="body" rows="8" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a short, human message here. Avoid links on the very first email for maximum Primary Inbox rate."></textarea>
           <input id="isHtml" type="checkbox" hidden>
         </div>
 
         <div class="tip-box">
-          {% raw %}<strong>Smart Personalization:</strong> Use <code>{Hi|Hello|Hey}</code> for dynamic text and <code>{{name}}</code>, <code>{{email}}</code>, or <code>{{ref_code}}</code> for recipient tags. Links are automatically formatted cleanly without spam triggers.{% endraw %}
+          {% raw %}<strong>Anti-Spam Tip:</strong> Keep <b>Pure Plain Text</b> active, avoid putting URLs/links in the first cold message, and use <code>{Hi|Hello|Hey} {{name}}</code> so every message is unique.{% endraw %}
         </div>
 
         <div id="spamWarning" class="warn-box">
-          <strong>⚠️ Deliverability Alert:</strong> <span id="spamWarningText"></span>
+          <strong>⚠️ Spam Filter Alert:</strong> <span id="spamWarningText"></span>
         </div>
 
         <label class="consent">
@@ -341,7 +337,7 @@
         <div class="status-line" id="status">Ready to dispatch.</div>
 
         <div class="btn-row">
-          <button id="sendBtn" class="btn btn-primary" type="submit">Send to Primary Inbox</button>
+          <button id="sendBtn" class="btn btn-primary" type="submit">Send Safely (1-by-1)</button>
           <button id="stopBtn" class="btn btn-stop" type="button" disabled>Stop</button>
         </div>
       </form>
@@ -365,7 +361,7 @@
         <div class="card-header">
           <div>
             <h2>Live Delivery Monitor</h2>
-            <p>Single-session SMTP stream</p>
+            <p>Human-paced 1-by-1 dispatch (6–11s gap)</p>
           </div>
           <span id="statePill" class="pill">Idle</span>
         </div>
@@ -391,23 +387,29 @@
   <script>
   (() => {
     const $ = id => document.getElementById(id);
-    let controller = null, stopUi = false;
+    let stopRequested = false;
+    let isRunning = false;
 
     const SPAM_WORDS = /\b(free|buy now|100%|discount|urgent|guaranteed|winner|click here|act now|limited time|risk-free|lottery|prize)\b/i;
 
-    function checkSpamWords() {
+    function checkSpamTriggers() {
       const text = $("subject").value + " " + $("body").value;
-      const match = text.match(SPAM_WORDS);
-      if (match) {
+      const wordMatch = text.match(SPAM_WORDS);
+      const hasUrl = /https?:\/\/|www\./i.test(text);
+
+      if (hasUrl) {
         $("spamWarning").style.display = "block";
-        $("spamWarningText").textContent = `Avoid "${match[0]}" — promotional words can push emails into the Promotions or Spam folder.`;
+        $("spamWarningText").textContent = "Links (http/www) on a first-time cold email from @gmail.com often trigger Gmail's Spam filter. Ask permission to send the link first!";
+      } else if (wordMatch) {
+        $("spamWarning").style.display = "block";
+        $("spamWarningText").textContent = `Avoid "${wordMatch[0]}" — promotional words push emails into Spam.`;
       } else {
         $("spamWarning").style.display = "none";
       }
     }
 
-    $("subject").addEventListener("input", checkSpamWords);
-    $("body").addEventListener("input", checkSpamWords);
+    $("subject").addEventListener("input", checkSpamTriggers);
+    $("body").addEventListener("input", checkSpamTriggers);
 
     function setMode(isHtml) {
       $("isHtml").checked = isHtml;
@@ -418,10 +420,8 @@
     $("htmlModeBtn").addEventListener("click", () => setMode(true));
 
     function parseRecipientEmails() {
-      return $("recipients").value
-        .split(/[\n,;]+/)
-        .map(s => s.trim())
-        .filter(Boolean);
+      const raw = $("recipients").value.split(/[\n,;]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+      return [...new Set(raw)];
     }
 
     $("recipients").addEventListener("input", () => {
@@ -435,43 +435,23 @@
       $("log").prepend(div);
     }
 
-    function updateCounts(e) {
-      ["total", "sent", "failed", "remaining"].forEach(k => {
-        if (e[k] !== undefined) $(k).textContent = e[k];
-      });
-      const total = Number($("total").textContent) || 0;
-      const done = (Number($("sent").textContent) || 0) + (Number($("failed").textContent) || 0);
-      $("progressBar").style.width = (total ? Math.min(100, done / total * 100) : 0) + "%";
+    function updateStats(total, sent, failed) {
+      $("total").textContent = total;
+      $("sent").textContent = sent;
+      $("failed").textContent = failed;
+      $("remaining").textContent = Math.max(0, total - sent - failed);
+      $("progressBar").style.width = (total ? Math.min(100, ((sent + failed) / total) * 100) : 0) + "%";
     }
 
-    function handleEvent(e) {
-      if (stopUi) return;
-      updateCounts(e);
-      if (e.type === "start") {
-        $("statePill").textContent = "Active";
-        $("status").textContent = "Dispatching 1-by-1 with human pacing...";
-        logLine(`Batch initialized for ${e.total} recipient(s).`);
-      } else if (e.type === "progress") {
-        const ok = e.result === "sent";
-        logLine(`${ok ? "DELIVERED" : "FAILED"} -> ${e.recipient}${e.error ? " (" + e.error + ")" : ""}`, ok ? "sent" : "failed");
-      } else if (e.type === "complete") {
-        $("statePill").textContent = "Done";
-        $("status").textContent = `Completed: ${e.sent} delivered, ${e.failed} failed.`;
-        logLine($("status").textContent, e.failed ? "failed" : "sent");
-      } else if (e.type === "error") {
-        $("status").textContent = e.message || "Error occurred.";
-        logLine($("status").textContent, "failed");
-      }
-    }
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
 
     $("sendForm").addEventListener("submit", async ev => {
       ev.preventDefault();
-      if (controller) return;
+      if (isRunning) return;
 
       const gmail = $("gmail").value.trim();
       const appPassClean = $("appPassword").value.replace(/\s+/g, "");
-      const rawList = parseRecipientEmails();
-      const recipients = rawList.map(email => ({ email }));
+      const recipients = parseRecipientEmails();
       $("recipientCount").textContent = recipients.length + " found";
 
       if (!gmail.toLowerCase().endsWith("@gmail.com")) {
@@ -483,76 +463,86 @@
         return;
       }
       if (!recipients.length || recipients.length > 25) {
-        $("status").textContent = "Enter between 1 and 25 recipients.";
+        $("status").textContent = "Enter between 1 and 25 unique recipients.";
         return;
       }
 
-      controller = new AbortController();
-      stopUi = false;
+      isRunning = true;
+      stopRequested = false;
       $("sendBtn").disabled = true;
       $("stopBtn").disabled = false;
       $("log").replaceChildren();
-      $("statePill").textContent = "Connecting";
-      $("status").textContent = "Opening secure Gmail SMTP session...";
+      $("statePill").textContent = "Active";
 
-      try {
-        const response = await fetch("/send-batch", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
-            sender_name: $("senderName").value.trim(),
-            gmail,
-            app_password: appPassClean,
-            subject: $("subject").value.trim(),
-            body: $("body").value,
-            is_html: $("isHtml").checked,
-            recipients,
-            consent_confirmed: true
-          })
-        });
+      let sent = 0, failed = 0;
+      const total = recipients.length;
+      updateStats(total, 0, 0);
+      logLine(`Started human-paced sending for ${total} recipient(s).`);
 
-        if (!response.ok) {
-          let message = `Error (${response.status})`;
-          try {
-            const d = await response.json();
-            message = d.message || d.error || message;
-          } catch {}
-          throw new Error(message);
+      for (let i = 0; i < total; i++) {
+        if (stopRequested) {
+          $("status").textContent = "Stopped by user.";
+          $("statePill").textContent = "Stopped";
+          logLine("Batch stopped by user.", "failed");
+          break;
         }
 
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const rows = buffer.split("\n");
-          buffer = rows.pop();
-          for (const row of rows) {
-            if (row.trim()) {
-              try { handleEvent(JSON.parse(row)); } catch {}
-            }
+        const recipient = recipients[i];
+        $("status").textContent = `Sending (${i + 1}/${total}) to ${recipient}...`;
+
+        try {
+          const response = await fetch("/send-one", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              sender_name: $("senderName").value.trim(),
+              gmail,
+              app_password: appPassClean,
+              subject: $("subject").value.trim(),
+              body: $("body").value,
+              is_html: $("isHtml").checked,
+              recipient
+            })
+          });
+
+          const data = await response.json();
+          if (response.ok && data.success) {
+            sent++;
+            logLine(`DELIVERED -> ${recipient}`, "sent");
+          } else {
+            failed++;
+            logLine(`FAILED -> ${recipient} (${data.message || "Error"})`, "failed");
           }
+        } catch (err) {
+          failed++;
+          logLine(`FAILED -> ${recipient} (Network error)`, "failed");
         }
-        if (buffer.trim()) {
-          try { handleEvent(JSON.parse(buffer)); } catch {}
+
+        updateStats(total, sent, failed);
+
+        // Wait 6 to 11 seconds between emails so Gmail does not flag cloud IP burst
+        if (i < total - 1 && !stopRequested) {
+          const waitSec = Math.floor(Math.random() * 6) + 6;
+          $("status").textContent = `Waiting ${waitSec}s (human pacing) before next email...`;
+          await sleep(waitSec * 1000);
         }
-      } catch (err) {
-        $("status").textContent = err.name === "AbortError" ? "Stopped by user." : (err.message || "Failed.");
-        logLine($("status").textContent, "failed");
-        $("statePill").textContent = "Stopped";
-      } finally {
-        controller = null;
-        $("sendBtn").disabled = false;
-        $("stopBtn").disabled = true;
       }
+
+      if (!stopRequested) {
+        $("statePill").textContent = "Done";
+        $("status").textContent = `Completed: ${sent} sent, ${failed} failed.`;
+        logLine($("status").textContent, failed ? "failed" : "sent");
+      }
+
+      isRunning = false;
+      $("sendBtn").disabled = false;
+      $("stopBtn").disabled = true;
     });
 
     $("stopBtn").addEventListener("click", () => {
-      stopUi = true;
-      if (controller) controller.abort();
+      stopRequested = true;
+      $("stopBtn").disabled = true;
+      $("status").textContent = "Stopping after current email...";
     });
   })();
   </script>
