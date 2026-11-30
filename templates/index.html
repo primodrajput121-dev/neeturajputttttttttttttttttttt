@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>InboxFlow — Direct Mail Console</title>
+  <title>InboxFlow — Fast Direct Mail Console</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -46,8 +46,8 @@
       font-size: 1.15rem;
     }
     .brand-badge {
-      background: #10b981;
-      color: #064e3b;
+      background: #38bdf8;
+      color: #0c4a6e;
       font-size: 0.7rem;
       font-weight: 700;
       padding: 0.15rem 0.55rem;
@@ -246,7 +246,7 @@
       height: 100%;
       width: 0%;
       background: linear-gradient(90deg, #2563eb, #10b981);
-      transition: width 0.3s ease;
+      transition: width 0.2s ease;
     }
     .status-line {
       font-size: 0.85rem;
@@ -272,8 +272,8 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span>✉️ InboxFlow</span>
-      <span class="brand-badge">Pure Plain-Text Mode</span>
+      <span>⚡ InboxFlow Turbo</span>
+      <span class="brand-badge">Fast Single-Session</span>
     </div>
     <form action="{{ url_for('logout') }}" method="post">
       <button class="logout-btn" type="submit">Log out</button>
@@ -285,7 +285,7 @@
       <div class="card-header">
         <div>
           <h2>Compose 1-on-1 Message</h2>
-          <p>Zero-HTML pure plain-text delivery with human pacing for Primary Inbox placement.</p>
+          <p>High-speed single-session SMTP stream with Pure Plain-Text Inbox optimization.</p>
         </div>
       </div>
 
@@ -313,16 +313,16 @@
           <div class="toolbar">
             <label for="body">Message Content</label>
             <div class="mode-pills">
-              <button type="button" id="textModeBtn" class="mode-btn active">Pure Plain Text (Best for Inbox)</button>
+              <button type="button" id="textModeBtn" class="mode-btn active">Pure Plain Text</button>
               <button type="button" id="htmlModeBtn" class="mode-btn">HTML</button>
             </div>
           </div>
-          <textarea id="body" rows="8" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a short, human message here. Avoid links on the very first email for maximum Primary Inbox rate."></textarea>
+          <textarea id="body" rows="8" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a short, human message here."></textarea>
           <input id="isHtml" type="checkbox" hidden>
         </div>
 
         <div class="tip-box">
-          {% raw %}<strong>Anti-Spam Tip:</strong> Keep <b>Pure Plain Text</b> active, avoid putting URLs/links in the first cold message, and use <code>{Hi|Hello|Hey} {{name}}</code> so every message is unique.{% endraw %}
+          {% raw %}<strong>Fast Inbox Tip:</strong> Use <code>{Hi|Hello|Hey} {{name}}</code> so every email has unique text even at high speed. Avoid putting URLs/links in cold first emails.{% endraw %}
         </div>
 
         <div id="spamWarning" class="warn-box">
@@ -334,10 +334,10 @@
           <span>I confirm these recipients opted in to receive this message.</span>
         </label>
 
-        <div class="status-line" id="status">Ready to dispatch.</div>
+        <div class="status-line" id="status">Ready for fast dispatch.</div>
 
         <div class="btn-row">
-          <button id="sendBtn" class="btn btn-primary" type="submit">Send Safely (1-by-1)</button>
+          <button id="sendBtn" class="btn btn-primary" type="submit">⚡ Send All Fast</button>
           <button id="stopBtn" class="btn btn-stop" type="button" disabled>Stop</button>
         </div>
       </form>
@@ -361,7 +361,7 @@
         <div class="card-header">
           <div>
             <h2>Live Delivery Monitor</h2>
-            <p>Human-paced 1-by-1 dispatch (6–11s gap)</p>
+            <p>Single-session stream (~0.5s/email)</p>
           </div>
           <span id="statePill" class="pill">Idle</span>
         </div>
@@ -387,8 +387,7 @@
   <script>
   (() => {
     const $ = id => document.getElementById(id);
-    let stopRequested = false;
-    let isRunning = false;
+    let controller = null;
 
     const SPAM_WORDS = /\b(free|buy now|100%|discount|urgent|guaranteed|winner|click here|act now|limited time|risk-free|lottery|prize)\b/i;
 
@@ -399,7 +398,7 @@
 
       if (hasUrl) {
         $("spamWarning").style.display = "block";
-        $("spamWarningText").textContent = "Links (http/www) on a first-time cold email from @gmail.com often trigger Gmail's Spam filter. Ask permission to send the link first!";
+        $("spamWarningText").textContent = "Links (http/www) on first-time cold emails often trigger Spam. Ask permission before sending links.";
       } else if (wordMatch) {
         $("spamWarning").style.display = "block";
         $("spamWarningText").textContent = `Avoid "${wordMatch[0]}" — promotional words push emails into Spam.`;
@@ -435,19 +434,37 @@
       $("log").prepend(div);
     }
 
-    function updateStats(total, sent, failed) {
-      $("total").textContent = total;
-      $("sent").textContent = sent;
-      $("failed").textContent = failed;
-      $("remaining").textContent = Math.max(0, total - sent - failed);
-      $("progressBar").style.width = (total ? Math.min(100, ((sent + failed) / total) * 100) : 0) + "%";
+    function updateCounts(e) {
+      ["total", "sent", "failed", "remaining"].forEach(k => {
+        if (e[k] !== undefined) $(k).textContent = e[k];
+      });
+      const total = Number($("total").textContent) || 0;
+      const done = (Number($("sent").textContent) || 0) + (Number($("failed").textContent) || 0);
+      $("progressBar").style.width = (total ? Math.min(100, (done / total) * 100) : 0) + "%";
     }
 
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    function handleEvent(e) {
+      updateCounts(e);
+      if (e.type === "start") {
+        $("statePill").textContent = "Sending";
+        $("status").textContent = `Fast streaming ${e.total} email(s)...`;
+        logLine(`Turbo batch started for ${e.total} recipient(s).`);
+      } else if (e.type === "progress") {
+        const ok = e.result === "sent";
+        logLine(`${ok ? "DELIVERED" : "FAILED"} -> ${e.recipient}${e.error ? " (" + e.error + ")" : ""}`, ok ? "sent" : "failed");
+      } else if (e.type === "complete") {
+        $("statePill").textContent = "Done";
+        $("status").textContent = `Completed: ${e.sent} sent, ${e.failed} failed.`;
+        logLine($("status").textContent, e.failed ? "failed" : "sent");
+      } else if (e.type === "error") {
+        $("status").textContent = e.message || "Error occurred.";
+        logLine($("status").textContent, "failed");
+      }
+    }
 
     $("sendForm").addEventListener("submit", async ev => {
       ev.preventDefault();
-      if (isRunning) return;
+      if (controller) return;
 
       const gmail = $("gmail").value.trim();
       const appPassClean = $("appPassword").value.replace(/\s+/g, "");
@@ -467,82 +484,69 @@
         return;
       }
 
-      isRunning = true;
-      stopRequested = false;
+      controller = new AbortController();
       $("sendBtn").disabled = true;
       $("stopBtn").disabled = false;
       $("log").replaceChildren();
-      $("statePill").textContent = "Active";
+      $("statePill").textContent = "Connecting";
+      $("status").textContent = "Opening fast Gmail SMTP session...";
 
-      let sent = 0, failed = 0;
-      const total = recipients.length;
-      updateStats(total, 0, 0);
-      logLine(`Started human-paced sending for ${total} recipient(s).`);
+      try {
+        const response = await fetch("/send-fast", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            sender_name: $("senderName").value.trim(),
+            gmail,
+            app_password: appPassClean,
+            subject: $("subject").value.trim(),
+            body: $("body").value,
+            is_html: $("isHtml").checked,
+            recipients
+          })
+        });
 
-      for (let i = 0; i < total; i++) {
-        if (stopRequested) {
-          $("status").textContent = "Stopped by user.";
-          $("statePill").textContent = "Stopped";
-          logLine("Batch stopped by user.", "failed");
-          break;
+        if (!response.ok) {
+          let message = `Error (${response.status})`;
+          try {
+            const d = await response.json();
+            message = d.message || d.error || message;
+          } catch {}
+          throw new Error(message);
         }
 
-        const recipient = recipients[i];
-        $("status").textContent = `Sending (${i + 1}/${total}) to ${recipient}...`;
-
-        try {
-          const response = await fetch("/send-one", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              sender_name: $("senderName").value.trim(),
-              gmail,
-              app_password: appPassClean,
-              subject: $("subject").value.trim(),
-              body: $("body").value,
-              is_html: $("isHtml").checked,
-              recipient
-            })
-          });
-
-          const data = await response.json();
-          if (response.ok && data.success) {
-            sent++;
-            logLine(`DELIVERED -> ${recipient}`, "sent");
-          } else {
-            failed++;
-            logLine(`FAILED -> ${recipient} (${data.message || "Error"})`, "failed");
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const rows = buffer.split("\n");
+          buffer = rows.pop();
+          for (const row of rows) {
+            if (row.trim()) {
+              try { handleEvent(JSON.parse(row)); } catch {}
+            }
           }
-        } catch (err) {
-          failed++;
-          logLine(`FAILED -> ${recipient} (Network error)`, "failed");
         }
-
-        updateStats(total, sent, failed);
-
-        // Wait 6 to 11 seconds between emails so Gmail does not flag cloud IP burst
-        if (i < total - 1 && !stopRequested) {
-          const waitSec = Math.floor(Math.random() * 6) + 6;
-          $("status").textContent = `Waiting ${waitSec}s (human pacing) before next email...`;
-          await sleep(waitSec * 1000);
+        if (buffer.trim()) {
+          try { handleEvent(JSON.parse(buffer)); } catch {}
         }
+      } catch (err) {
+        $("status").textContent = err.name === "AbortError" ? "Stopped by user." : (err.message || "Failed.");
+        logLine($("status").textContent, "failed");
+        $("statePill").textContent = "Stopped";
+      } finally {
+        controller = null;
+        $("sendBtn").disabled = false;
+        $("stopBtn").disabled = true;
       }
-
-      if (!stopRequested) {
-        $("statePill").textContent = "Done";
-        $("status").textContent = `Completed: ${sent} sent, ${failed} failed.`;
-        logLine($("status").textContent, failed ? "failed" : "sent");
-      }
-
-      isRunning = false;
-      $("sendBtn").disabled = false;
-      $("stopBtn").disabled = true;
     });
 
     $("stopBtn").addEventListener("click", () => {
-      stopRequested = true;
-      $("stopBtn").disabled = true;
-      $("status").textContent = "Stopping after current email...";
+      if (controller) controller.abort();
     });
   })();
   </script>
