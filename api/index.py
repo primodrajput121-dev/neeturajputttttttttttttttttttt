@@ -16,6 +16,7 @@ from email.utils import formataddr, make_msgid, formatdate
 from flask import Flask, request, render_template, redirect, url_for, jsonify, session, Response
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+
 app = Flask(
     __name__,
     template_folder=str(BASE_DIR / "templates"),
@@ -23,10 +24,7 @@ app = Flask(
     static_url_path="/static",
 )
 
-handler = app
-application = app
-
-SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "change-this-to-any-long-random-secret-1234567890"
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-console-v2-secret-key-99887766"
 LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "").strip() or "1234"
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "").strip()
@@ -46,6 +44,7 @@ SMTP_PORT = 465
 SMTP_TIMEOUT = 30
 MAX_RECIPIENTS = 25
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+URL_RE = re.compile(r"(https?://[^\s<>\"']+)")
 
 
 def clean(v, limit=250):
@@ -76,7 +75,6 @@ def html_to_text(v):
 
 
 def parse_spintax(text):
-    """Resolves {Option A|Option B|Option C} spintax variations dynamically."""
     if not text:
         return ""
     spun = str(text)
@@ -108,18 +106,35 @@ def normalize_recipient(item):
     if not out["hello"]:
         out["hello"] = random.choice(["Hello", "Hi there", "Greetings"])
     if not out["thanks"]:
-        out["thanks"] = random.choice(["Thanks", "Best regards", "Thank you"])
+        out["thanks"] = random.choice(["Thanks", "Best regards", "Kind regards"])
     if not out["ref_code"]:
         out["ref_code"] = f"REF-{random.randint(10000, 99999)}"
     return out
 
 
 def personalize(v, r):
-    # First resolve spintax variations, then replace recipient placeholders
     res = parse_spintax(str(v or ""))
     for k in ("hi", "hello", "thanks", "name", "email", "ref_code"):
         res = re.sub(r"\{\{\s*" + k + r"\s*\}\}", r.get(k, ""), res, flags=re.IGNORECASE)
     return res
+
+
+def format_clean_html_body(plain_text):
+    """Formats plain text and links into a natural, clean 1-on-1 Gmail layout that avoids spam triggers."""
+    escaped = html.escape(plain_text)
+    # Format URLs cleanly without spammy button wrappers
+    def link_replacer(match):
+        url = match.group(1)
+        display_url = re.sub(r"^https?://(www\.)?", "", url).rstrip("/")
+        return f'<a href="{url}" style="color: #1a73e8; text-decoration: underline;" target="_blank" rel="noopener">{display_url}</a>'
+
+    linked_text = URL_RE.sub(link_replacer, escaped)
+    paragraphs = [p.strip() for p in linked_text.split("\n\n") if p.strip()]
+    html_paragraphs = "".join(
+        f'<p style="margin: 0 0 14px 0; font-family: Arial, Helvetica, sans-serif; font-size: 14px; line-height: 1.6; color: #202124;">{p.replace(chr(10), "<br>")}</p>'
+        for p in paragraphs
+    )
+    return f'<div dir="ltr" style="max-width: 600px; color: #202124;">{html_paragraphs}</div>'
 
 
 def build_email_message(sender_email, sender_name, subject, body, is_html, r):
@@ -142,9 +157,8 @@ def build_email_message(sender_email, sender_name, subject, body, is_html, r):
         msg.add_alternative(final_body, subtype="html")
     else:
         msg.set_content(final_body)
-        # Adding clean minimal HTML alternative improves primary inbox placement
-        safe_html = "<div dir='ltr' style='font-family: Arial, sans-serif; font-size: 14px; color: #222222; line-height: 1.5;'>" + html.escape(final_body).replace("\n", "<br>") + "</div>"
-        msg.add_alternative(safe_html, subtype="html")
+        clean_html = format_clean_html_body(final_body)
+        msg.add_alternative(clean_html, subtype="html")
 
     return msg
 
@@ -158,9 +172,8 @@ def send_via_resend(to_email, sender_name, subject, body, is_html, r):
         "reply_to": FROM_EMAIL,
         "subject": final_subject,
         "text": html_to_text(final_body) if is_html else final_body,
+        "html": final_body if is_html else format_clean_html_body(final_body),
     }
-    if is_html:
-        payload["html"] = final_body
     req = urllib.request.Request(
         "https://api.resend.com/emails",
         data=json.dumps(payload).encode(),
@@ -189,7 +202,7 @@ def not_found(e):
 def server_error(e):
     if request.path.startswith("/send-batch") or request.path.startswith("/health"):
         return jsonify({"success": False, "message": "Server error, please try again."}), 500
-    return render_template("login.html", error="Something went wrong. Please login again."), 500
+    return render_template("login.html", error="Session expired. Please login again."), 500
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -221,7 +234,7 @@ def home():
 
 @app.route("/health")
 def health():
-    mode = "Resend (Inbox)" if RESEND_API_KEY and FROM_EMAIL else "Gmail SMTP (Single Session)"
+    mode = "Resend (Inbox)" if RESEND_API_KEY and FROM_EMAIL else "Gmail SMTP (Primary Inbox Mode)"
     return jsonify({"status": "ok", "mode": mode, "max_recipients": MAX_RECIPIENTS})
 
 
@@ -291,9 +304,8 @@ def send_batch():
                 item.update({"total": total, "sent": sent, "failed": failed, "remaining": total - sent - failed})
                 yield event_line(item)
                 if idx < total - 1:
-                    time.sleep(random.uniform(0.8, 1.8))
+                    time.sleep(random.uniform(0.8, 1.6))
         else:
-            # Reuse ONE authenticated SMTP connection to prevent Gmail bot/spam flagging
             ctx = ssl.create_default_context()
             try:
                 with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=SMTP_TIMEOUT) as smtp:
@@ -315,9 +327,8 @@ def send_batch():
                         item.update({"total": total, "sent": sent, "failed": failed, "remaining": total - sent - failed})
                         yield event_line(item)
 
-                        # Human-like delay between emails to stay in Primary Inbox
                         if idx < total - 1:
-                            time.sleep(random.uniform(1.2, 2.8))
+                            time.sleep(random.uniform(1.2, 2.5))
             except Exception as exc:
                 yield event_line({"type": "error", "message": f"SMTP Connection Error: {str(exc)[:250]}"})
                 return
@@ -337,7 +348,3 @@ def send_batch():
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Accel-Buffering"] = "no"
     return resp
-
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False)
