@@ -3,122 +3,387 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Secure Mail Console</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <title>InboxFlow — Direct Mail Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --success: #059669;
+      --danger: #dc2626;
+      --warning: #d97706;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    .topbar {
+      background: #0f172a;
+      color: #fff;
+      padding: 1rem 2rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.08);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+    }
+    .brand-badge {
+      background: #10b981;
+      color: #064e3b;
+      font-size: 0.7rem;
+      font-weight: 700;
+      padding: 0.15rem 0.55rem;
+      border-radius: 99px;
+      text-transform: uppercase;
+    }
+    .logout-btn {
+      background: rgba(255,255,255,0.1);
+      color: #f8fafc;
+      border: 1px solid rgba(255,255,255,0.2);
+      padding: 0.45rem 1rem;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .logout-btn:hover { background: #ef4444; border-color: #ef4444; }
+
+    .container {
+      max-width: 1260px;
+      margin: 2rem auto;
+      padding: 0 1.25rem;
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 1.5rem;
+      align-items: start;
+    }
+    @media (max-width: 920px) { .container { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.75rem;
+      box-shadow: 0 4px 6px -1px rgba(15, 23, 42, 0.04);
+    }
+    .card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 1.25rem;
+      padding-bottom: 0.9rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .card-header h2 { font-size: 1.15rem; font-weight: 700; }
+    .card-header p { font-size: 0.85rem; color: var(--muted); }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+      margin-bottom: 1rem;
+    }
+    @media (max-width: 600px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    .field { margin-bottom: 1rem; }
+    .field label {
+      display: block;
+      font-size: 0.85rem;
+      font-weight: 600;
+      margin-bottom: 0.4rem;
+      color: #334155;
+    }
+    input[type="text"], input[type="email"], input[type="password"], textarea {
+      width: 100%;
+      padding: 0.7rem 0.9rem;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      font-family: inherit;
+      font-size: 0.95rem;
+      color: var(--text);
+      background: #f8fafc;
+      transition: all 0.2s;
+    }
+    input:focus, textarea:focus {
+      outline: none;
+      background: #fff;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+    }
+    textarea { resize: vertical; line-height: 1.55; }
+
+    .toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 0.45rem;
+    }
+    .mode-pills {
+      display: inline-flex;
+      background: #e2e8f0;
+      padding: 3px;
+      border-radius: 8px;
+    }
+    .mode-btn {
+      border: none;
+      background: transparent;
+      padding: 0.3rem 0.75rem;
+      font-size: 0.8rem;
+      font-weight: 600;
+      border-radius: 6px;
+      cursor: pointer;
+      color: #475569;
+    }
+    .mode-btn.active {
+      background: #fff;
+      color: var(--primary);
+      box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+    }
+
+    .tip-box {
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      border-radius: 10px;
+      padding: 0.75rem 1rem;
+      font-size: 0.82rem;
+      color: #1e40af;
+      margin-bottom: 1rem;
+    }
+    .warn-box {
+      display: none;
+      background: #fffbeb;
+      border: 1px solid #fde68a;
+      border-left: 4px solid #f59e0b;
+      border-radius: 10px;
+      padding: 0.75rem 1rem;
+      font-size: 0.83rem;
+      color: #92400e;
+      margin-bottom: 1rem;
+    }
+
+    .consent {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      font-size: 0.85rem;
+      color: #334155;
+      margin: 1rem 0;
+      cursor: pointer;
+    }
+    .consent input { width: 16px; height: 16px; accent-color: var(--primary); }
+
+    .btn-row { display: flex; gap: 0.75rem; margin-top: 1rem; }
+    .btn {
+      flex: 1;
+      padding: 0.8rem 1.25rem;
+      border: none;
+      border-radius: 10px;
+      font-family: inherit;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-stop { background: #fee2e2; color: var(--danger); flex: 0.45; }
+    .btn-stop:hover:not(:disabled) { background: #fecaca; }
+    .btn-stop:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .right-stack { display: flex; flex-direction: column; gap: 1.5rem; }
+    .pill {
+      background: #e0e7ff;
+      color: #3730a3;
+      padding: 0.25rem 0.7rem;
+      border-radius: 99px;
+      font-size: 0.78rem;
+      font-weight: 700;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 0.65rem;
+      margin-bottom: 1rem;
+    }
+    .stat-box {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.75rem 0.5rem;
+      text-align: center;
+    }
+    .stat-box span { display: block; font-size: 0.7rem; font-weight: 700; color: var(--muted); }
+    .stat-box strong { font-size: 1.35rem; font-weight: 700; }
+    .c-green { color: var(--success); }
+    .c-red { color: var(--danger); }
+    .c-amber { color: var(--warning); }
+
+    .progress-bg {
+      height: 8px;
+      background: #e2e8f0;
+      border-radius: 99px;
+      overflow: hidden;
+      margin-bottom: 1rem;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #2563eb, #10b981);
+      transition: width 0.3s ease;
+    }
+    .status-line {
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--primary);
+      margin-bottom: 0.75rem;
+    }
+    .log-box {
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: 10px;
+      padding: 0.85rem;
+      height: 190px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8rem;
+    }
+    .log-item { padding: 0.25rem 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
+    .log-item.sent { color: #34d399; }
+    .log-item.failed { color: #f87171; }
+  </style>
 </head>
 <body>
   <header class="topbar">
-    <div class="app-title"><span class="plane">➤</span> Secure Mail Console</div>
+    <div class="brand">
+      <span>✉️ InboxFlow</span>
+      <span class="brand-badge">Primary Inbox Mode</span>
+    </div>
     <form action="{{ url_for('logout') }}" method="post">
       <button class="logout-btn" type="submit">Log out</button>
     </form>
   </header>
 
-  <main class="dashboard">
+  <main class="container">
     <section class="card">
-      <h2>Compose Email</h2>
-      <p class="help-text">Send personalized 1-on-1 emails via single-session Gmail SMTP for Primary Inbox delivery.</p>
+      <div class="card-header">
+        <div>
+          <h2>Compose 1-on-1 Message</h2>
+          <p>Clean formatting and human-paced sending for Gmail Primary Inbox placement.</p>
+        </div>
+      </div>
 
       <form id="sendForm">
-        <div class="two-col">
-          <div>
+        <div class="grid-2">
+          <div class="field">
             <label for="senderName">Sender Name</label>
-            <input id="senderName" required placeholder="Your name or business">
+            <input id="senderName" type="text" required placeholder="e.g. Rahul Sharma">
           </div>
-          <div>
-            <label for="gmail">Your Gmail</label>
+          <div class="field">
+            <label for="gmail">Your Gmail Address</label>
             <input id="gmail" type="email" required placeholder="you@gmail.com">
           </div>
-          <div>
-            <label for="appPassword">App Password</label>
-            <input id="appPassword" type="password" required autocomplete="new-password" placeholder="16-char app password">
+          <div class="field">
+            <label for="appPassword">Gmail App Password (16-Digit)</label>
+            <input id="appPassword" type="password" required autocomplete="new-password" placeholder="xxxx xxxx xxxx xxxx">
           </div>
-          <div>
-            <label for="subject">Email Subject (Spintax Supported)</label>
-            <input id="subject" required maxlength="250" placeholder="{Quick question|Site overview|Quick note}">
-          </div>
-        </div>
-
-        <div class="body-heading">
-          <label for="body">Message Body</label>
-          <div class="mode-switch">
-            <button type="button" id="textModeBtn" class="mode active">Plain Text</button>
-            <button type="button" id="htmlModeBtn" class="mode">HTML</button>
-          </div>
-        </div>
-        <textarea id="body" class="message-body" rows="9" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a short, conversational message here without spam words..."></textarea>
-        <input id="isHtml" type="checkbox" hidden>
-
-        <div class="info-strip">
-          <span class="shuffle">⇄</span>
-          <div>
-            <strong>Inbox Deliverability &amp; Spintax</strong>
-            <small>{% raw %}Use <code>{Hi|Hello|Hey}</code> for dynamic variations and <code>{{name}}</code>, <code>{{email}}</code>, <code>{{ref_code}}</code> for personalization. Avoid spam words like FREE, BUY NOW, or URGENT.{% endraw %}</small>
+          <div class="field">
+            <label for="subject">Subject Line (Spintax Enabled)</label>
+            <input id="subject" type="text" required maxlength="250" placeholder="{Quick question|Quick note|Site overview}">
           </div>
         </div>
 
-        <div id="spamWarning" class="info-strip" style="display:none; border-left: 3px solid #f59e0b;">
-          <span>⚠️</span>
-          <div>
-            <strong>Spam Trigger Word Detected</strong>
-            <small id="spamWarningText">Avoid promotional trigger words to keep emails in the Primary Inbox.</small>
+        <div class="field">
+          <div class="toolbar">
+            <label for="body">Message Content</label>
+            <div class="mode-pills">
+              <button type="button" id="textModeBtn" class="mode-btn active">Clean Text + Smart Links</button>
+              <button type="button" id="htmlModeBtn" class="mode-btn">Raw HTML</button>
+            </div>
           </div>
+          <textarea id="body" rows="8" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a natural, conversational email here. Any link like https://example.com will be automatically styled cleanly for Primary Inbox delivery."></textarea>
+          <input id="isHtml" type="checkbox" hidden>
         </div>
 
-        <h3 class="security-heading">Permission &amp; Compliance</h3>
-        <div class="consent-row">
+        <div class="tip-box">
+          {% raw %}<strong>Smart Personalization:</strong> Use <code>{Hi|Hello|Hey}</code> for dynamic text and <code>{{name}}</code>, <code>{{email}}</code>, or <code>{{ref_code}}</code> for recipient tags. Links are automatically formatted cleanly without spam triggers.{% endraw %}
+        </div>
+
+        <div id="spamWarning" class="warn-box">
+          <strong>⚠️ Deliverability Alert:</strong> <span id="spamWarningText"></span>
+        </div>
+
+        <label class="consent">
           <input id="consent" type="checkbox" required>
-          <label for="consent">I confirm these recipients agreed to receive this email.</label>
-        </div>
+          <span>I confirm these recipients opted in to receive this message.</span>
+        </label>
 
-        <p class="status" id="status" role="status">Ready to send.</p>
+        <div class="status-line" id="status">Ready to dispatch.</div>
 
-        <div class="action-row">
-          <button id="sendBtn" class="send-btn" type="submit">Send All</button>
-          <button id="stopBtn" class="stop-btn" type="button" disabled>Stop UI Updates</button>
+        <div class="btn-row">
+          <button id="sendBtn" class="btn btn-primary" type="submit">Send to Primary Inbox</button>
+          <button id="stopBtn" class="btn btn-stop" type="button" disabled>Stop</button>
         </div>
       </form>
     </section>
 
-    <div class="right-column">
-      <section class="card recipients-card">
-        <div class="section-heading">
+    <div class="right-stack">
+      <section class="card">
+        <div class="card-header">
           <div>
             <h2>Recipients</h2>
-            <p>Paste email addresses separated by commas, semicolons, or new lines (max 25).</p>
+            <p>Up to 25 emails per batch (comma or line separated).</p>
           </div>
-          <span id="recipientCount" class="badge">0 found</span>
+          <span id="recipientCount" class="pill">0 found</span>
         </div>
-        <label for="recipients">Recipient Emails</label>
-        <textarea id="recipients" class="recipient-input" rows="6" required placeholder="person@example.com&#10;another@example.com"></textarea>
-        <small>Duplicate or invalid email addresses are automatically filtered on the server.</small>
+        <div class="field" style="margin-bottom:0;">
+          <textarea id="recipients" rows="5" required placeholder="client1@gmail.com&#10;client2@company.com" style="font-family: monospace; font-size: 0.88rem;"></textarea>
+        </div>
       </section>
 
       <section class="card">
-        <div class="section-heading">
+        <div class="card-header">
           <div>
-            <h2>Progress Monitor</h2>
-            <p>Live 1-by-1 delivery progress with human-like pacing.</p>
+            <h2>Live Delivery Monitor</h2>
+            <p>Single-session SMTP stream</p>
           </div>
-          <span id="statePill" class="badge">Ready</span>
+          <span id="statePill" class="pill">Idle</span>
         </div>
 
-        <div class="stats-grid">
-          <div class="stat"><span>TOTAL</span><strong id="total">0</strong></div>
-          <div class="stat"><span>SENT</span><strong id="sent" class="green">0</strong></div>
-          <div class="stat"><span>FAILED</span><strong id="failed" class="red">0</strong></div>
-          <div class="stat"><span>REMAINING</span><strong id="remaining" class="orange">0</strong></div>
+        <div class="stats">
+          <div class="stat-box"><span>TOTAL</span><strong id="total">0</strong></div>
+          <div class="stat-box"><span>SENT</span><strong id="sent" class="c-green">0</strong></div>
+          <div class="stat-box"><span>FAILED</span><strong id="failed" class="c-red">0</strong></div>
+          <div class="stat-box"><span>LEFT</span><strong id="remaining" class="c-amber">0</strong></div>
         </div>
 
-        <div class="progress-track">
-          <div id="progressBar"></div>
+        <div class="progress-bg">
+          <div id="progressBar" class="progress-fill"></div>
         </div>
 
-        <h3>Activity Log</h3>
-        <div id="log" class="results" aria-live="polite">
-          <div class="result-row">Sending results will appear here.</div>
+        <div id="log" class="log-box" aria-live="polite">
+          <div class="log-item">Waiting for batch start...</div>
         </div>
-        <p class="help-text">Keep messages short, conversational, and link-free on first contact for highest Inbox rate.</p>
       </section>
     </div>
   </main>
@@ -128,14 +393,14 @@
     const $ = id => document.getElementById(id);
     let controller = null, stopUi = false;
 
-    const SPAM_WORDS = /\b(free|buy now|100%|discount|urgent|guaranteed|winner|click here|act now|limited time|risk-free)\b/i;
+    const SPAM_WORDS = /\b(free|buy now|100%|discount|urgent|guaranteed|winner|click here|act now|limited time|risk-free|lottery|prize)\b/i;
 
     function checkSpamWords() {
       const text = $("subject").value + " " + $("body").value;
       const match = text.match(SPAM_WORDS);
       if (match) {
-        $("spamWarning").style.display = "flex";
-        $("spamWarningText").textContent = `Word "${match[0]}" may trigger spam filters. Consider rephrasing.`;
+        $("spamWarning").style.display = "block";
+        $("spamWarningText").textContent = `Avoid "${match[0]}" — promotional words can push emails into the Promotions or Spam folder.`;
       } else {
         $("spamWarning").style.display = "none";
       }
@@ -165,8 +430,8 @@
 
     function logLine(message, kind = "") {
       const div = document.createElement("div");
-      div.className = "result-row " + kind;
-      div.textContent = message;
+      div.className = "log-item " + kind;
+      div.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
       $("log").prepend(div);
     }
 
@@ -183,18 +448,18 @@
       if (stopUi) return;
       updateCounts(e);
       if (e.type === "start") {
-        $("statePill").textContent = "Sending";
-        $("status").textContent = "Sending started (safe human pacing)…";
-        logLine(`Started ${e.total} recipient(s).`);
+        $("statePill").textContent = "Active";
+        $("status").textContent = "Dispatching 1-by-1 with human pacing...";
+        logLine(`Batch initialized for ${e.total} recipient(s).`);
       } else if (e.type === "progress") {
         const ok = e.result === "sent";
-        logLine(`${ok ? "Sent" : "Failed"}: ${e.recipient || "Recipient"}${e.error ? " — " + e.error : ""}`, ok ? "sent" : "failed");
+        logLine(`${ok ? "DELIVERED" : "FAILED"} -> ${e.recipient}${e.error ? " (" + e.error + ")" : ""}`, ok ? "sent" : "failed");
       } else if (e.type === "complete") {
-        $("statePill").textContent = "Finished";
-        $("status").textContent = `Finished: ${e.sent} sent, ${e.failed} failed.`;
+        $("statePill").textContent = "Done";
+        $("status").textContent = `Completed: ${e.sent} delivered, ${e.failed} failed.`;
         logLine($("status").textContent, e.failed ? "failed" : "sent");
       } else if (e.type === "error") {
-        $("status").textContent = e.message || "Sending failed.";
+        $("status").textContent = e.message || "Error occurred.";
         logLine($("status").textContent, "failed");
       }
     }
@@ -210,7 +475,7 @@
       $("recipientCount").textContent = recipients.length + " found";
 
       if (!gmail.toLowerCase().endsWith("@gmail.com")) {
-        $("status").textContent = "Use a valid @gmail.com sender address.";
+        $("status").textContent = "Enter a valid @gmail.com address.";
         return;
       }
       if (appPassClean.length !== 16) {
@@ -218,11 +483,7 @@
         return;
       }
       if (!recipients.length || recipients.length > 25) {
-        $("status").textContent = "Enter 1–25 recipients.";
-        return;
-      }
-      if (!$("consent").checked) {
-        $("status").textContent = "Confirm recipient permission before sending.";
+        $("status").textContent = "Enter between 1 and 25 recipients.";
         return;
       }
 
@@ -232,7 +493,7 @@
       $("stopBtn").disabled = false;
       $("log").replaceChildren();
       $("statePill").textContent = "Connecting";
-      $("status").textContent = "Authenticating with Gmail SMTP…";
+      $("status").textContent = "Opening secure Gmail SMTP session...";
 
       try {
         const response = await fetch("/send-batch", {
@@ -252,14 +513,13 @@
         });
 
         if (!response.ok) {
-          let message = `Request failed (${response.status}).`;
+          let message = `Error (${response.status})`;
           try {
             const d = await response.json();
             message = d.message || d.error || message;
           } catch {}
           throw new Error(message);
         }
-        if (!response.body) throw new Error("Streaming response unavailable.");
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -280,9 +540,7 @@
           try { handleEvent(JSON.parse(buffer)); } catch {}
         }
       } catch (err) {
-        $("status").textContent = err.name === "AbortError"
-          ? "Browser request cancelled; some emails may already have been sent."
-          : (err.message || "Sending failed.");
+        $("status").textContent = err.name === "AbortError" ? "Stopped by user." : (err.message || "Failed.");
         logLine($("status").textContent, "failed");
         $("statePill").textContent = "Stopped";
       } finally {
