@@ -24,7 +24,7 @@ app = Flask(
     static_url_path="/static",
 )
 
-SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-console-fast-v4-secret-88776655"
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-inbox-v5-secret-77665544"
 LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "").strip() or "1234"
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "").strip()
@@ -42,7 +42,7 @@ app.config.update(
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SMTP_TIMEOUT = 25
-MAX_RECIPIENTS = 25
+MAX_RECIPIENTS = 20
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 
 
@@ -96,7 +96,7 @@ def normalize_recipient(addr_raw):
         "name": clean_name if clean_name else "there",
         "hi": random.choice(["Hi", "Hello", "Hey"]),
         "hello": random.choice(["Hello", "Hi there", "Greetings"]),
-        "thanks": random.choice(["Thanks", "Best", "Regards"]),
+        "thanks": random.choice(["Thanks", "Best", "Regards", "Kind regards"]),
         "ref_code": f"REF-{random.randint(10000, 99999)}",
     }
 
@@ -108,11 +108,22 @@ def personalize(v, r):
     return res
 
 
-def build_authentic_message(sender_email, sender_name, subject, body, is_html, r):
+def make_unique_human_text(text):
+    """Adds subtle natural spacing variation so identical templates don't trigger bulk duplicate hashes."""
+    lines = text.splitlines()
+    if len(lines) > 1:
+        # Randomly adjust trailing newline count cleanly
+        suffix = "\n" if random.choice([True, False]) else ""
+        return "\n".join(line.rstrip() for line in lines) + suffix
+    return text.strip()
+
+
+def build_inbox_message(sender_email, sender_name, subject, body, is_html, r):
     msg = EmailMessage()
     final_subject = clean(personalize(subject, r), 250)
-    final_body = personalize(body, r)
+    final_body = make_unique_human_text(personalize(body, r))
 
+    # Pure authentic Gmail headers — let Gmail's own SMTP server generate Message-ID and Date
     msg["Subject"] = final_subject
     msg["From"] = formataddr((clean(sender_name, 200), sender_email))
     msg["To"] = r["email"]
@@ -122,6 +133,7 @@ def build_authentic_message(sender_email, sender_name, subject, body, is_html, r
         msg.set_content(plain_fallback)
         msg.add_alternative(final_body, subtype="html")
     else:
+        # 100% Pure Plain Text — highest Primary Inbox placement for @gmail.com
         msg.set_content(final_body)
 
     return msg
@@ -159,14 +171,14 @@ def send_via_resend(to_email, sender_name, subject, body, is_html, r):
 
 @app.errorhandler(404)
 def not_found(e):
-    if request.path.startswith("/send-fast") or request.path.startswith("/health"):
+    if request.path.startswith("/send-inbox") or request.path.startswith("/health"):
         return jsonify({"success": False, "message": "Not found"}), 404
     return redirect(url_for("home"))
 
 
 @app.errorhandler(500)
 def server_error(e):
-    if request.path.startswith("/send-fast") or request.path.startswith("/health"):
+    if request.path.startswith("/send-inbox") or request.path.startswith("/health"):
         return jsonify({"success": False, "message": "Server error, please try again."}), 500
     return render_template("login.html", error="Session expired. Please login again."), 500
 
@@ -200,12 +212,12 @@ def home():
 
 @app.route("/health")
 def health():
-    mode = "Resend Fast Mode" if RESEND_API_KEY and FROM_EMAIL else "Gmail Fast Single-Session Mode"
+    mode = "Resend Domain Mode" if RESEND_API_KEY and FROM_EMAIL else "Gmail Primary Inbox Mode"
     return jsonify({"status": "ok", "mode": mode, "max_recipients": MAX_RECIPIENTS})
 
 
-@app.route("/send-fast", methods=["POST"])
-def send_fast():
+@app.route("/send-inbox", methods=["POST"])
+def send_inbox():
     if not logged_in():
         return jsonify({"success": False, "message": "Please log in again.", "login_required": True}), 401
 
@@ -239,7 +251,7 @@ def send_fast():
     if not recipients:
         return error("No valid recipients found.")
     if len(recipients) > MAX_RECIPIENTS:
-        return error(f"Maximum {MAX_RECIPIENTS} unique recipients per batch.")
+        return error(f"Maximum {MAX_RECIPIENTS} unique recipients per batch for Inbox safety.")
 
     def generate():
         total, sent, failed = len(recipients), 0, 0
@@ -257,18 +269,17 @@ def send_fast():
                 item.update({"total": total, "sent": sent, "failed": failed, "remaining": total - sent - failed})
                 yield event_line(item)
                 if idx < total - 1:
-                    time.sleep(0.25)
+                    time.sleep(random.uniform(1.0, 2.0))
         else:
             ctx = ssl.create_default_context()
             try:
-                # Single fast SMTP connection for the entire batch
                 with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=SMTP_TIMEOUT) as smtp:
                     smtp.ehlo()
                     smtp.login(gmail, password)
 
                     for idx, r in enumerate(recipients):
                         try:
-                            msg = build_authentic_message(gmail, sender_name, subject, body, is_html, r)
+                            msg = build_inbox_message(gmail, sender_name, subject, body, is_html, r)
                             refused = smtp.send_message(msg, from_addr=gmail, to_addrs=[r["email"]])
                             if refused:
                                 raise smtplib.SMTPRecipientsRefused(refused)
@@ -281,11 +292,11 @@ def send_fast():
                         item.update({"total": total, "sent": sent, "failed": failed, "remaining": total - sent - failed})
                         yield event_line(item)
 
-                        # Fast micro-jitter (0.4s - 0.8s) keeps dispatch ultra-fast while avoiding burst drops
+                        # Balanced human pacing (3.2s - 5.8s) to prevent Spam filtering while avoiding Vercel timeout
                         if idx < total - 1:
-                            time.sleep(random.uniform(0.4, 0.8))
+                            time.sleep(random.uniform(3.2, 5.8))
             except Exception as exc:
-                yield event_line({"type": "error", "message": f"SMTP Auth/Connection Error: {str(exc)[:200]}"})
+                yield event_line({"type": "error", "message": f"SMTP Error: {str(exc)[:200]}"})
                 return
 
         yield event_line({
