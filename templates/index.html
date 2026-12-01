@@ -184,7 +184,7 @@
       gap: 0.6rem;
       font-size: 0.85rem;
       color: #334155;
-      margin: 1rem 0;
+      margin: 0.65rem 0;
       cursor: pointer;
     }
     .consent input { width: 16px; height: 16px; accent-color: var(--primary); }
@@ -273,7 +273,7 @@
   <header class="topbar">
     <div class="brand">
       <span>✉️ InboxFlow</span>
-      <span class="brand-badge">25-Batch Inbox Safe</span>
+      <span class="brand-badge">Unique Ref Anti-Spam</span>
     </div>
     <form action="{{ url_for('logout') }}" method="post">
       <button class="logout-btn" type="submit">Log out</button>
@@ -285,7 +285,7 @@
       <div class="card-header">
         <div>
           <h2>Compose 1-on-1 Message</h2>
-          <p>Fast 25-email smart micro-batch dispatch with Pure Plain-Text Inbox delivery.</p>
+          <p>Auto-generates a unique Reference Code per email to prevent duplicate-hash spam filtering.</p>
         </div>
       </div>
 
@@ -317,17 +317,22 @@
               <button type="button" id="htmlModeBtn" class="mode-btn">HTML</button>
             </div>
           </div>
-          <textarea id="body" rows="8" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a short, conversational message here without links on the first email."></textarea>
+          <textarea id="body" rows="8" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a short, conversational message here. A unique reference code will be automatically attached so every recipient gets a distinct message."></textarea>
           <input id="isHtml" type="checkbox" hidden>
         </div>
 
         <div class="tip-box">
-          {% raw %}<strong>Primary Inbox Tip:</strong> Use <code>{Hi|Hello|Hey} {{name}}</code>, keep <b>Pure Plain Text</b> selected, and avoid links/URLs on cold first emails so all 25 land in Inbox.{% endraw %}
+          {% raw %}<strong>Anti-Spam Protection Active:</strong> Use <code>{Hi|Hello|Hey} {{name}}</code> or <code>{{ref_code}}</code> anywhere in your text. If omitted, a unique <code>Ref: #XXXXX-XX</code> is automatically added at the bottom of every email.{% endraw %}
         </div>
 
         <div id="spamWarning" class="warn-box">
           <strong>⚠️ Spam Filter Alert:</strong> <span id="spamWarningText"></span>
         </div>
+
+        <label class="consent">
+          <input id="autoRef" type="checkbox" checked>
+          <span>Automatically attach unique Reference Code (<code>Ref: #XXXXX</code>) to each email</span>
+        </label>
 
         <label class="consent">
           <input id="consent" type="checkbox" required>
@@ -361,7 +366,7 @@
         <div class="card-header">
           <div>
             <h2>Live Delivery Monitor</h2>
-            <p>Fast micro-batch stream (~1.2s/email)</p>
+            <p>Unique Ref ID + Pure Plain-Text stream</p>
           </div>
           <span id="statePill" class="pill">Idle</span>
         </div>
@@ -477,9 +482,8 @@
       const total = allRecipients.length;
       let sent = 0, failed = 0;
       updateStats(total, 0, 0);
-      logLine(`Started Inbox-safe fast batch for ${total} recipient(s).`);
+      logLine(`Started Inbox-safe batch with unique Reference Codes for ${total} recipient(s).`);
 
-      // Split 25 emails into micro-chunks of 5 to prevent Vercel Serverless timeouts while staying fast
       const CHUNK_SIZE = 5;
       for (let i = 0; i < total; i += CHUNK_SIZE) {
         if (stopRequested) break;
@@ -500,6 +504,7 @@
               subject: $("subject").value.trim(),
               body: $("body").value,
               is_html: $("isHtml").checked,
+              auto_ref: $("autoRef").checked,
               recipients: chunk
             })
           });
@@ -530,7 +535,7 @@
                 if (e.type === "progress") {
                   if (e.result === "sent") {
                     sent++;
-                    logLine(`DELIVERED -> ${e.recipient}`, "sent");
+                    logLine(`DELIVERED -> ${e.recipient} [Ref: ${e.ref}]`, "sent");
                   } else {
                     failed++;
                     logLine(`FAILED -> ${e.recipient} (${e.error || "Error"})`, "failed");
@@ -559,9 +564,8 @@
           controller = null;
         }
 
-        // Brief 1.5s breather between 5-email chunks so Gmail never flags a 25-email burst
         if (i + CHUNK_SIZE < total && !stopRequested) {
-          await sleep(1500);
+          await sleep(1600);
         }
       }
 
