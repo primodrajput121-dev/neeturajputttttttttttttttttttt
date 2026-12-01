@@ -5,6 +5,7 @@ import json
 import hmac
 import html
 import time
+import string
 import smtplib
 import random
 import urllib.request
@@ -29,7 +30,7 @@ app = Flask(
     static_url_path="/static",
 )
 
-SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-inbox-v7-secret-99881122"
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-inbox-v8-secret-99881122"
 LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "").strip() or "1234"
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "").strip()
@@ -78,6 +79,12 @@ def html_to_text(v):
     return re.sub(r"\n{3,}", "\n\n", html.unescape(v)).strip()
 
 
+def generate_unique_ref():
+    digits = random.randint(10000, 99999)
+    tag = "".join(random.choices(string.ascii_uppercase, k=2))
+    return f"#{digits}-{tag}"
+
+
 def parse_spintax(text):
     if not text:
         return ""
@@ -102,36 +109,43 @@ def normalize_recipient(addr_raw):
         "hi": random.choice(["Hi", "Hello", "Hey"]),
         "hello": random.choice(["Hello", "Hi there", "Greetings"]),
         "thanks": random.choice(["Thanks", "Best", "Regards", "Kind regards"]),
-        "ref_code": f"REF-{random.randint(10000, 99999)}",
+        "ref_code": generate_unique_ref(),
     }
 
 
-def personalize(v, r):
-    res = parse_spintax(str(v or ""))
+def personalize(v, r, auto_append_ref=False):
+    raw_str = str(v or "")
+    has_manual_ref = bool(re.search(r"\{\{\s*ref_code\s*\}\}", raw_str, flags=re.IGNORECASE))
+    res = parse_spintax(raw_str)
     for k in ("hi", "hello", "thanks", "name", "email", "ref_code"):
         res = re.sub(r"\{\{\s*" + k + r"\s*\}\}", r.get(k, ""), res, flags=re.IGNORECASE)
+
+    # Automatically append a clean, unique reference tag if user didn't place {{ref_code}} manually
+    if auto_append_ref and not has_manual_ref:
+        res = f"{res.rstrip()}\n\n--\nRef: {r['ref_code']}"
     return res
 
 
 def apply_natural_variation(text):
-    """Adds subtle natural line spacing variation so identical templates avoid bulk duplicate hash filters."""
     lines = [line.rstrip() for line in text.strip().splitlines()]
     if len(lines) > 1 and random.choice([True, False]):
         return "\n".join(lines) + "\n"
     return "\n".join(lines)
 
 
-def build_inbox_mime(sender_email, sender_name, subject, body, is_html, r):
-    final_subject = clean(personalize(subject, r), 250)
-    final_body = apply_natural_variation(personalize(body, r))
+def build_inbox_mime(sender_email, sender_name, subject, body, is_html, r, auto_ref=True):
+    final_subject = clean(personalize(subject, r, auto_append_ref=False), 250)
+    final_body = apply_natural_variation(personalize(body, r, auto_append_ref=auto_ref))
 
     if is_html:
         msg = MIMEMultipart("alternative")
         plain_fallback = html_to_text(final_body) or "Please view this message in an HTML email client."
+        html_body = final_body
+        if auto_ref and r["ref_code"] not in html_body:
+            html_body = f"{html_body}<br><br><small style='color:#64748b;'>Ref: {r['ref_code']}</small>"
         msg.attach(MIMEText(plain_fallback, "plain", "utf-8"))
-        msg.attach(MIMEText(final_body, "html", "utf-8"))
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
     else:
-        # 100% Pure Plain-Text MIME (matches real human Gmail compose)
         msg = MIMEText(final_body, "plain", "utf-8")
 
     msg["Subject"] = final_subject
@@ -140,9 +154,9 @@ def build_inbox_mime(sender_email, sender_name, subject, body, is_html, r):
     return msg
 
 
-def send_via_resend(to_email, sender_name, subject, body, is_html, r):
-    final_subject = clean(personalize(subject, r), 250)
-    final_body = personalize(body, r)
+def send_via_resend(to_email, sender_name, subject, body, is_html, r, auto_ref=True):
+    final_subject = clean(personalize(subject, r, auto_append_ref=False), 250)
+    final_body = personalize(body, r, auto_append_ref=auto_ref)
     payload = {
         "from": f"{sender_name} <{FROM_EMAIL}>",
         "to": [to_email],
@@ -232,6 +246,7 @@ def send_chunk():
     subject = clean(data.get("subject", ""), 250)
     body = str(data.get("body", ""))
     is_html = data.get("is_html") is True
+    auto_ref = data.get("auto_ref", True) is True
     incoming = data.get("recipients", [])
     use_resend = bool(RESEND_API_KEY and FROM_EMAIL)
 
@@ -258,8 +273,8 @@ def send_chunk():
         if use_resend:
             for idx, r in enumerate(recipients):
                 try:
-                    send_via_resend(r["email"], sender_name, subject, body, is_html, r)
-                    yield event_line({"type": "progress", "recipient": r["email"], "result": "sent"})
+                    send_via_resend(r["email"], sender_name, subject, body, is_html, r, auto_ref=auto_ref)
+                    yield event_line({"type": "progress", "recipient": r["email"], "ref": r["ref_code"], "result": "sent"})
                 except Exception as exc:
                     yield event_line({"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]})
                 if idx < len(recipients) - 1:
@@ -273,17 +288,16 @@ def send_chunk():
 
                     for idx, r in enumerate(recipients):
                         try:
-                            msg = build_inbox_mime(gmail, sender_name, subject, body, is_html, r)
+                            msg = build_inbox_mime(gmail, sender_name, subject, body, is_html, r, auto_ref=auto_ref)
                             refused = smtp.sendmail(gmail, [r["email"]], msg.as_string())
                             if refused:
                                 raise smtplib.SMTPRecipientsRefused(refused)
-                            yield event_line({"type": "progress", "recipient": r["email"], "result": "sent"})
+                            yield event_line({"type": "progress", "recipient": r["email"], "ref": r["ref_code"], "result": "sent"})
                         except Exception as exc:
                             yield event_line({"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]})
 
-                        # Optimal 0.9s - 1.6s pacing inside micro-chunks: fast enough for 25 mails, safe from burst spam
                         if idx < len(recipients) - 1:
-                            time.sleep(random.uniform(0.9, 1.6))
+                            time.sleep(random.uniform(1.1, 1.8))
             except Exception as exc:
                 yield event_line({"type": "error", "message": f"SMTP Auth/Connection Error: {str(exc)[:200]}"})
                 return
