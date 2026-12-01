@@ -11,9 +11,14 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 from datetime import timedelta
-from email.message import EmailMessage
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
 from email.utils import formataddr
+from email import charset
 from flask import Flask, request, render_template, redirect, url_for, jsonify, session, Response
+
+# Force 7bit/8bit clean encoding instead of Python's default base64/quoted-printable fingerprint
+charset.add_charset('utf-8', charset.SHORTEST, None, 'utf-8')
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -24,7 +29,7 @@ app = Flask(
     static_url_path="/static",
 )
 
-SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-inbox-v5-secret-77665544"
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-clean-v6-secret-11223344"
 LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "").strip() or "1234"
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "").strip()
@@ -42,7 +47,7 @@ app.config.update(
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SMTP_TIMEOUT = 25
-MAX_RECIPIENTS = 20
+MAX_RECIPIENTS = 15
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 
 
@@ -108,34 +113,22 @@ def personalize(v, r):
     return res
 
 
-def make_unique_human_text(text):
-    """Adds subtle natural spacing variation so identical templates don't trigger bulk duplicate hashes."""
-    lines = text.splitlines()
-    if len(lines) > 1:
-        # Randomly adjust trailing newline count cleanly
-        suffix = "\n" if random.choice([True, False]) else ""
-        return "\n".join(line.rstrip() for line in lines) + suffix
-    return text.strip()
-
-
-def build_inbox_message(sender_email, sender_name, subject, body, is_html, r):
-    msg = EmailMessage()
+def build_clean_gmail_mime(sender_email, sender_name, subject, body, is_html, r):
     final_subject = clean(personalize(subject, r), 250)
-    final_body = make_unique_human_text(personalize(body, r))
+    final_body = personalize(body, r).strip()
 
-    # Pure authentic Gmail headers — let Gmail's own SMTP server generate Message-ID and Date
+    if is_html:
+        msg = MIMEMultipart("alternative")
+        plain_fallback = html_to_text(final_body) or "Please view this message in an HTML email client."
+        msg.attach(MIMEText(plain_fallback, "plain", "utf-8"))
+        msg.attach(MIMEText(final_body, "html", "utf-8"))
+    else:
+        # Pure single-part text/plain (identical to standard personal Gmail compose)
+        msg = MIMEText(final_body, "plain", "utf-8")
+
     msg["Subject"] = final_subject
     msg["From"] = formataddr((clean(sender_name, 200), sender_email))
     msg["To"] = r["email"]
-
-    if is_html:
-        plain_fallback = html_to_text(final_body) or "Please view this message in an HTML-compatible client."
-        msg.set_content(plain_fallback)
-        msg.add_alternative(final_body, subtype="html")
-    else:
-        # 100% Pure Plain Text — highest Primary Inbox placement for @gmail.com
-        msg.set_content(final_body)
-
     return msg
 
 
@@ -212,7 +205,7 @@ def home():
 
 @app.route("/health")
 def health():
-    mode = "Resend Domain Mode" if RESEND_API_KEY and FROM_EMAIL else "Gmail Primary Inbox Mode"
+    mode = "Resend Custom Domain (100% Inbox)" if RESEND_API_KEY and FROM_EMAIL else "Gmail Clean MIME Mode"
     return jsonify({"status": "ok", "mode": mode, "max_recipients": MAX_RECIPIENTS})
 
 
@@ -274,13 +267,13 @@ def send_inbox():
             ctx = ssl.create_default_context()
             try:
                 with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=SMTP_TIMEOUT) as smtp:
-                    smtp.ehlo()
+                    smtp.ehlo("gmail.com")
                     smtp.login(gmail, password)
 
                     for idx, r in enumerate(recipients):
                         try:
-                            msg = build_inbox_message(gmail, sender_name, subject, body, is_html, r)
-                            refused = smtp.send_message(msg, from_addr=gmail, to_addrs=[r["email"]])
+                            msg = build_clean_gmail_mime(gmail, sender_name, subject, body, is_html, r)
+                            refused = smtp.sendmail(gmail, [r["email"]], msg.as_string())
                             if refused:
                                 raise smtplib.SMTPRecipientsRefused(refused)
                             sent += 1
@@ -292,9 +285,8 @@ def send_inbox():
                         item.update({"total": total, "sent": sent, "failed": failed, "remaining": total - sent - failed})
                         yield event_line(item)
 
-                        # Balanced human pacing (3.2s - 5.8s) to prevent Spam filtering while avoiding Vercel timeout
                         if idx < total - 1:
-                            time.sleep(random.uniform(3.2, 5.8))
+                            time.sleep(random.uniform(3.5, 6.0))
             except Exception as exc:
                 yield event_line({"type": "error", "message": f"SMTP Error: {str(exc)[:200]}"})
                 return
