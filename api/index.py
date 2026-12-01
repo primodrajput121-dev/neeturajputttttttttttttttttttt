@@ -17,7 +17,7 @@ from email.utils import formataddr
 from email import charset
 from flask import Flask, request, render_template, redirect, url_for, jsonify, session, Response
 
-# Force 7bit/8bit clean encoding instead of Python's default base64/quoted-printable fingerprint
+# Remove Python's default base64/quoted-printable script fingerprint to match native Gmail web client
 charset.add_charset('utf-8', charset.SHORTEST, None, 'utf-8')
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -29,7 +29,7 @@ app = Flask(
     static_url_path="/static",
 )
 
-SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-clean-v6-secret-11223344"
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-inbox-v7-secret-99881122"
 LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "").strip() or "1234"
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "").strip()
@@ -47,7 +47,7 @@ app.config.update(
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SMTP_TIMEOUT = 25
-MAX_RECIPIENTS = 15
+MAX_RECIPIENTS = 25
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 
 
@@ -113,9 +113,17 @@ def personalize(v, r):
     return res
 
 
-def build_clean_gmail_mime(sender_email, sender_name, subject, body, is_html, r):
+def apply_natural_variation(text):
+    """Adds subtle natural line spacing variation so identical templates avoid bulk duplicate hash filters."""
+    lines = [line.rstrip() for line in text.strip().splitlines()]
+    if len(lines) > 1 and random.choice([True, False]):
+        return "\n".join(lines) + "\n"
+    return "\n".join(lines)
+
+
+def build_inbox_mime(sender_email, sender_name, subject, body, is_html, r):
     final_subject = clean(personalize(subject, r), 250)
-    final_body = personalize(body, r).strip()
+    final_body = apply_natural_variation(personalize(body, r))
 
     if is_html:
         msg = MIMEMultipart("alternative")
@@ -123,7 +131,7 @@ def build_clean_gmail_mime(sender_email, sender_name, subject, body, is_html, r)
         msg.attach(MIMEText(plain_fallback, "plain", "utf-8"))
         msg.attach(MIMEText(final_body, "html", "utf-8"))
     else:
-        # Pure single-part text/plain (identical to standard personal Gmail compose)
+        # 100% Pure Plain-Text MIME (matches real human Gmail compose)
         msg = MIMEText(final_body, "plain", "utf-8")
 
     msg["Subject"] = final_subject
@@ -164,14 +172,14 @@ def send_via_resend(to_email, sender_name, subject, body, is_html, r):
 
 @app.errorhandler(404)
 def not_found(e):
-    if request.path.startswith("/send-inbox") or request.path.startswith("/health"):
+    if request.path.startswith("/send-chunk") or request.path.startswith("/health"):
         return jsonify({"success": False, "message": "Not found"}), 404
     return redirect(url_for("home"))
 
 
 @app.errorhandler(500)
 def server_error(e):
-    if request.path.startswith("/send-inbox") or request.path.startswith("/health"):
+    if request.path.startswith("/send-chunk") or request.path.startswith("/health"):
         return jsonify({"success": False, "message": "Server error, please try again."}), 500
     return render_template("login.html", error="Session expired. Please login again."), 500
 
@@ -205,12 +213,12 @@ def home():
 
 @app.route("/health")
 def health():
-    mode = "Resend Custom Domain (100% Inbox)" if RESEND_API_KEY and FROM_EMAIL else "Gmail Clean MIME Mode"
+    mode = "Resend Custom Domain" if RESEND_API_KEY and FROM_EMAIL else "Gmail Pure Inbox Mode"
     return jsonify({"status": "ok", "mode": mode, "max_recipients": MAX_RECIPIENTS})
 
 
-@app.route("/send-inbox", methods=["POST"])
-def send_inbox():
+@app.route("/send-chunk", methods=["POST"])
+def send_chunk():
     if not logged_in():
         return jsonify({"success": False, "message": "Please log in again.", "login_required": True}), 401
 
@@ -244,25 +252,18 @@ def send_inbox():
     if not recipients:
         return error("No valid recipients found.")
     if len(recipients) > MAX_RECIPIENTS:
-        return error(f"Maximum {MAX_RECIPIENTS} unique recipients per batch for Inbox safety.")
+        return error(f"Maximum {MAX_RECIPIENTS} unique recipients allowed.")
 
     def generate():
-        total, sent, failed = len(recipients), 0, 0
-        yield event_line({"type": "start", "total": total, "sent": 0, "failed": 0, "remaining": total})
-
         if use_resend:
             for idx, r in enumerate(recipients):
                 try:
                     send_via_resend(r["email"], sender_name, subject, body, is_html, r)
-                    sent += 1
-                    item = {"type": "progress", "recipient": r["email"], "result": "sent"}
+                    yield event_line({"type": "progress", "recipient": r["email"], "result": "sent"})
                 except Exception as exc:
-                    failed += 1
-                    item = {"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]}
-                item.update({"total": total, "sent": sent, "failed": failed, "remaining": total - sent - failed})
-                yield event_line(item)
-                if idx < total - 1:
-                    time.sleep(random.uniform(1.0, 2.0))
+                    yield event_line({"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]})
+                if idx < len(recipients) - 1:
+                    time.sleep(random.uniform(0.6, 1.1))
         else:
             ctx = ssl.create_default_context()
             try:
@@ -272,32 +273,22 @@ def send_inbox():
 
                     for idx, r in enumerate(recipients):
                         try:
-                            msg = build_clean_gmail_mime(gmail, sender_name, subject, body, is_html, r)
+                            msg = build_inbox_mime(gmail, sender_name, subject, body, is_html, r)
                             refused = smtp.sendmail(gmail, [r["email"]], msg.as_string())
                             if refused:
                                 raise smtplib.SMTPRecipientsRefused(refused)
-                            sent += 1
-                            item = {"type": "progress", "recipient": r["email"], "result": "sent"}
+                            yield event_line({"type": "progress", "recipient": r["email"], "result": "sent"})
                         except Exception as exc:
-                            failed += 1
-                            item = {"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]}
+                            yield event_line({"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]})
 
-                        item.update({"total": total, "sent": sent, "failed": failed, "remaining": total - sent - failed})
-                        yield event_line(item)
-
-                        if idx < total - 1:
-                            time.sleep(random.uniform(3.5, 6.0))
+                        # Optimal 0.9s - 1.6s pacing inside micro-chunks: fast enough for 25 mails, safe from burst spam
+                        if idx < len(recipients) - 1:
+                            time.sleep(random.uniform(0.9, 1.6))
             except Exception as exc:
-                yield event_line({"type": "error", "message": f"SMTP Error: {str(exc)[:200]}"})
+                yield event_line({"type": "error", "message": f"SMTP Auth/Connection Error: {str(exc)[:200]}"})
                 return
 
-        yield event_line({
-            "type": "complete",
-            "total": total,
-            "sent": sent,
-            "failed": failed,
-            "remaining": 0
-        })
+        yield event_line({"type": "chunk_done"})
 
     resp = Response(generate(), content_type="application/x-ndjson; charset=utf-8")
     resp.headers["Cache-Control"] = "no-store, no-cache, no-transform"
