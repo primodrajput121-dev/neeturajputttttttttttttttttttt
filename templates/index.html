@@ -484,7 +484,6 @@
       updateStats(total, 0, 0);
       logLine(`Started Inbox-safe batch with unique Reference Codes for ${total} recipient(s).`);
 
-      // 3-email micro-chunks with balanced human pacing to stay well under Vercel timeouts and Gmail burst limits
       const CHUNK_SIZE = 3;
       for (let i = 0; i < total; i += CHUNK_SIZE) {
         if (stopRequested) break;
@@ -566,7 +565,7 @@
         }
 
         if (i + CHUNK_SIZE < total && !stopRequested) {
-          await sleep(2200);
+          await sleep(1800);
         }
       }
 
