@@ -366,7 +366,7 @@
         <div class="card-header">
           <div>
             <h2>Live Delivery Monitor</h2>
-            <p>Unique Ref ID + Pure Plain-Text stream</p>
+            <p>Unique Ref ID + Safe Human Pacing stream</p>
           </div>
           <span id="statePill" class="pill">Idle</span>
         </div>
@@ -484,7 +484,8 @@
       updateStats(total, 0, 0);
       logLine(`Started Inbox-safe batch with unique Reference Codes for ${total} recipient(s).`);
 
-      const CHUNK_SIZE = 5;
+      // 3-email micro-chunks with balanced human pacing to stay well under Vercel timeouts and Gmail burst limits
+      const CHUNK_SIZE = 3;
       for (let i = 0; i < total; i += CHUNK_SIZE) {
         if (stopRequested) break;
 
@@ -565,7 +566,7 @@
         }
 
         if (i + CHUNK_SIZE < total && !stopRequested) {
-          await sleep(1600);
+          await sleep(2200);
         }
       }
 
