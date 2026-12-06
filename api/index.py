@@ -12,14 +12,9 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 from datetime import timedelta
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
+from email.message import EmailMessage
 from email.utils import formataddr
-from email import charset
 from flask import Flask, request, render_template, redirect, url_for, jsonify, session, Response
-
-# Remove Python's default base64/quoted-printable script fingerprint to match native Gmail web client
-charset.add_charset('utf-8', charset.SHORTEST, None, 'utf-8')
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -30,7 +25,7 @@ app = Flask(
     static_url_path="/static",
 )
 
-SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "secure-mail-inbox-v9-secret-99881122"
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "inboxflow-secure-session-key-2026"
 LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "").strip() or "1234"
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "").strip()
@@ -121,35 +116,29 @@ def personalize(v, r, auto_append_ref=False):
         res = re.sub(r"\{\{\s*" + k + r"\s*\}\}", r.get(k, ""), res, flags=re.IGNORECASE)
 
     if auto_append_ref and not has_manual_ref:
-        res = f"{res.rstrip()}\n\n--\nRef: {r['ref_code']}"
+        res = f"{res.rstrip()}\n\nRef: {r['ref_code']}"
     return res
 
 
-def apply_natural_variation(text):
-    lines = [line.rstrip() for line in text.strip().splitlines()]
-    if len(lines) > 1 and random.choice([True, False]):
-        return "\n".join(lines) + "\n"
-    return "\n".join(lines)
-
-
-def build_inbox_mime(sender_email, sender_name, subject, body, is_html, r, auto_ref=True):
+def build_message(sender_email, sender_name, subject, body, is_html, r, auto_ref=True):
     final_subject = clean(personalize(subject, r, auto_append_ref=False), 250)
-    final_body = apply_natural_variation(personalize(body, r, auto_append_ref=auto_ref))
+    final_body = personalize(body, r, auto_append_ref=auto_ref).strip()
 
-    if is_html:
-        msg = MIMEMultipart("alternative")
-        plain_fallback = html_to_text(final_body) or "Please view this message in an HTML email client."
-        html_body = final_body
-        if auto_ref and r["ref_code"] not in html_body:
-            html_body = f"{html_body}<br><br><small style='color:#64748b;'>Ref: {r['ref_code']}</small>"
-        msg.attach(MIMEText(plain_fallback, "plain", "utf-8"))
-        msg.attach(MIMEText(html_body, "html", "utf-8"))
-    else:
-        msg = MIMEText(final_body, "plain", "utf-8")
-
+    msg = EmailMessage()
     msg["Subject"] = final_subject
     msg["From"] = formataddr((clean(sender_name, 200), sender_email))
     msg["To"] = r["email"]
+
+    if is_html:
+        plain_fallback = html_to_text(final_body) or "Please view this message in an HTML email client."
+        html_body = final_body
+        if auto_ref and r["ref_code"] not in html_body:
+            html_body = f"{html_body}<br><br><small>Ref: {r['ref_code']}</small>"
+        msg.set_content(plain_fallback)
+        msg.add_alternative(html_body, subtype="html")
+    else:
+        msg.set_content(final_body)
+
     return msg
 
 
@@ -226,7 +215,7 @@ def home():
 
 @app.route("/health")
 def health():
-    mode = "Resend Custom Domain" if RESEND_API_KEY and FROM_EMAIL else "Gmail Pure Inbox Mode"
+    mode = "Resend Custom Domain" if RESEND_API_KEY and FROM_EMAIL else "Gmail SMTP Mode"
     return jsonify({"status": "ok", "mode": mode, "max_recipients": MAX_RECIPIENTS})
 
 
@@ -277,7 +266,7 @@ def send_chunk():
                 except Exception as exc:
                     yield event_line({"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]})
                 if idx < len(recipients) - 1:
-                    time.sleep(random.uniform(1.0, 1.8))
+                    time.sleep(random.uniform(1.0, 1.6))
         else:
             ctx = ssl.create_default_context()
             try:
@@ -287,17 +276,16 @@ def send_chunk():
 
                     for idx, r in enumerate(recipients):
                         try:
-                            msg = build_inbox_mime(gmail, sender_name, subject, body, is_html, r, auto_ref=auto_ref)
-                            refused = smtp.sendmail(gmail, [r["email"]], msg.as_string())
+                            msg = build_message(gmail, sender_name, subject, body, is_html, r, auto_ref=auto_ref)
+                            refused = smtp.send_message(msg, from_addr=gmail, to_addrs=[r["email"]])
                             if refused:
                                 raise smtplib.SMTPRecipientsRefused(refused)
                             yield event_line({"type": "progress", "recipient": r["email"], "ref": r["ref_code"], "result": "sent"})
                         except Exception as exc:
                             yield event_line({"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]})
 
-                        # Safe 1.8s - 3.2s pacing inside 3-email micro-chunks for Primary Inbox delivery
                         if idx < len(recipients) - 1:
-                            time.sleep(random.uniform(1.8, 3.2))
+                            time.sleep(random.uniform(1.5, 2.5))
             except Exception as exc:
                 yield event_line({"type": "error", "message": f"SMTP Auth/Connection Error: {str(exc)[:200]}"})
                 return
