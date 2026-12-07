@@ -5,19 +5,30 @@ import json
 import hmac
 import html
 import time
-import string
+import uuid
 import smtplib
 import random
+import threading
 import urllib.request
 import urllib.error
 from pathlib import Path
-from datetime import timedelta
+from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
-from email.utils import formataddr
-from flask import Flask, request, render_template, redirect, url_for, jsonify, session, Response
+from email.utils import formataddr, make_msgid, formatdate
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from flask import (
+    Flask,
+    request,
+    render_template,
+    redirect,
+    url_for,
+    jsonify,
+    session,
+    Response,
+    stream_with_context,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-
 app = Flask(
     __name__,
     template_folder=str(BASE_DIR / "templates"),
@@ -25,26 +36,43 @@ app = Flask(
     static_url_path="/static",
 )
 
-SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or "inboxflow-secure-session-key-2026"
-LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "").strip() or "1234"
+handler = app
+application = app
+
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip()
+LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "").strip()
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "").strip()
 
-is_vercel = bool(os.environ.get("VERCEL"))
+if len(SESSION_SECRET) < 32:
+    raise RuntimeError("Set SESSION_SECRET in Vercel to at least 32 characters.")
+if not LOGIN_PASSWORD:
+    raise RuntimeError("Set LOGIN_PASSWORD in Vercel.")
+
 app.secret_key = SESSION_SECRET
 app.config.update(
-    SESSION_COOKIE_SECURE=is_vercel,
+    SESSION_COOKIE_SECURE=True,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
-    MAX_CONTENT_LENGTH=1000000,
+    MAX_CONTENT_LENGTH=1_000_000,
 )
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SMTP_TIMEOUT = 25
+RESEND_ENDPOINT = "https://api.resend.com/emails"
 MAX_RECIPIENTS = 25
-EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+MAX_WORKERS = 2
+EMAIL_RE = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"
+)
+SPINTAX_RE = re.compile(r"\{([^{}]+)\}")
+DANGEROUS_TAG_RE = re.compile(
+    r"(?is)<\s*(script|iframe|object|embed|form|input|button|textarea|select|meta|link|base)[^>]*>.*?<\s*/\s*\1\s*>|<\s*(script|iframe|object|embed|form|input|button|textarea|select|meta|link|base)[^>]*/?\s*>"
+)
+EVENT_ATTR_RE = re.compile(r"""(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""")
+JS_URI_RE = re.compile(r"""(?i)(href|src)\s*=\s*["']?\s*javascript:[^"'>\s]*["']?""")
 
 
 def clean(v, limit=250):
@@ -67,123 +95,175 @@ def event_line(d):
     return json.dumps(d, ensure_ascii=False) + "\n"
 
 
+def generate_ref_code():
+    date_part = datetime.now(timezone.utc).strftime("%Y%m%d")
+    rand_part = uuid.uuid4().hex[:6].upper()
+    return f"REF-{date_part}-{rand_part}"
+
+
+def sanitize_html(raw_html):
+    cleaned = DANGEROUS_TAG_RE.sub("", str(raw_html or ""))
+    cleaned = EVENT_ATTR_RE.sub("", cleaned)
+    cleaned = JS_URI_RE.sub(r'\1="#"', cleaned)
+    return cleaned.strip()
+
+
 def html_to_text(v):
+    v = sanitize_html(v)
     v = re.sub(r"(?i)<\s*br\s*/?\s*>", "\n", v)
     v = re.sub(r"(?i)</\s*(p|div|li|h[1-6])\s*>", "\n", v)
     v = re.sub(r"<[^>]*>", " ", v)
-    return re.sub(r"\n{3,}", "\n\n", html.unescape(v)).strip()
+    v = html.unescape(v)
+    v = re.sub(r"[ \t]+", " ", v)
+    v = re.sub(r"\n{3,}", "\n\n", v)
+    return v.strip()
 
 
-def generate_unique_ref():
-    digits = random.randint(10000, 99999)
-    tag = "".join(random.choices(string.ascii_uppercase, k=2))
-    return f"#{digits}-{tag}"
+def apply_spintax(text):
+    result = str(text or "")
+    for _ in range(40):
+        match = SPINTAX_RE.search(result)
+        if not match:
+            break
+        choices = [c.strip() for c in match.group(1).split("|")]
+        picked = random.choice(choices) if choices else ""
+        result = result[: match.start()] + picked + result[match.end() :]
+    return result.replace("{", "").replace("}", "")
 
 
-def parse_spintax(text):
-    if not text:
-        return ""
-    spun = str(text)
-    pattern = re.compile(r"\{([^{}|]+\|[^{}]+)\}")
-    iterations = 0
-    while pattern.search(spun) and iterations < 25:
-        spun = pattern.sub(lambda m: random.choice(m.group(1).split("|")).strip(), spun)
-        iterations += 1
-    return spun
-
-
-def normalize_recipient(addr_raw):
-    addr = str(addr_raw or "").strip().lower()
+def normalize_recipient(item):
+    if isinstance(item, str):
+        item = {"email": item}
+    if not isinstance(item, dict):
+        return None
+    addr = str(item.get("email", "")).strip().lower()
     if not valid_email(addr):
         return None
-    raw_prefix = addr.split("@")[0]
-    clean_name = re.sub(r"[0-9_.-]+", " ", raw_prefix).strip().title()
-    return {
+    local_part, _, _ = addr.partition("@")
+    out = {
         "email": addr,
-        "name": clean_name if clean_name else "there",
-        "hi": random.choice(["Hi", "Hello", "Hey"]),
-        "hello": random.choice(["Hello", "Hi there", "Greetings"]),
-        "thanks": random.choice(["Thanks", "Best", "Regards", "Kind regards"]),
-        "ref_code": generate_unique_ref(),
+        "ref_code": generate_ref_code(),
     }
+    for k in ("name", "hi", "hello", "thanks"):
+        out[k] = clean(item.get(k, ""), 150)
+    if not out["name"]:
+        out["name"] = local_part
+    if not out["hi"]:
+        out["hi"] = "Hi"
+    if not out["hello"]:
+        out["hello"] = "Hello"
+    if not out["thanks"]:
+        out["thanks"] = "Thanks"
+    return out
 
 
-def personalize(v, r, auto_append_ref=False):
-    raw_str = str(v or "")
-    has_manual_ref = bool(re.search(r"\{\{\s*ref_code\s*\}\}", raw_str, flags=re.IGNORECASE))
-    res = parse_spintax(raw_str)
+def personalize(v, r, is_html=False):
+    res = apply_spintax(str(v or ""))
     for k in ("hi", "hello", "thanks", "name", "email", "ref_code"):
-        res = re.sub(r"\{\{\s*" + k + r"\s*\}\}", r.get(k, ""), res, flags=re.IGNORECASE)
+        val = r.get(k, "")
+        if is_html and k in ("name", "hi", "hello", "thanks"):
+            val = html.escape(val)
+        res = res.replace("{{" + k + "}}", val)
+    return sanitize_html(res) if is_html else res
 
-    if auto_append_ref and not has_manual_ref:
-        res = f"{res.rstrip()}\n\nRef: {r['ref_code']}"
-    return res
 
-
-def build_message(sender_email, sender_name, subject, body, is_html, r, auto_ref=True):
-    final_subject = clean(personalize(subject, r, auto_append_ref=False), 250)
-    final_body = personalize(body, r, auto_append_ref=auto_ref).strip()
-
-    msg = EmailMessage()
-    msg["Subject"] = final_subject
-    msg["From"] = formataddr((clean(sender_name, 200), sender_email))
-    msg["To"] = r["email"]
-
+def append_ref_footer(body, is_html, ref_code, raw_template):
+    if "{{ref_code}}" in str(raw_template or ""):
+        return body
+    safe_ref = html.escape(ref_code)
     if is_html:
-        plain_fallback = html_to_text(final_body) or "Please view this message in an HTML email client."
-        html_body = final_body
-        if auto_ref and r["ref_code"] not in html_body:
-            html_body = f"{html_body}<br><br><small>Ref: {r['ref_code']}</small>"
-        msg.set_content(plain_fallback)
-        msg.add_alternative(html_body, subtype="html")
-    else:
-        msg.set_content(final_body)
-
-    return msg
+        footer = (
+            f'<p style="margin-top:16px;color:#666666;font-size:12px;">'
+            f"Ref: {safe_ref}</p>"
+        )
+        if "</body>" in body.lower():
+            return re.sub(r"(?i)</body>", footer + "</body>", body, count=1)
+        return body + "\n" + footer
+    return f"{body.rstrip()}\n\nRef: {safe_ref}"
 
 
-def send_via_resend(to_email, sender_name, subject, body, is_html, r, auto_ref=True):
-    final_subject = clean(personalize(subject, r, auto_append_ref=False), 250)
-    final_body = personalize(body, r, auto_append_ref=auto_ref)
+def send_via_resend(to_email, sender_name, subject, body, is_html, r):
+    rendered_subject = clean(personalize(subject, r, is_html=False), 250)
+    rendered_body = append_ref_footer(
+        personalize(body, r, is_html=is_html),
+        is_html,
+        r["ref_code"],
+        body,
+    )
     payload = {
-        "from": f"{sender_name} <{FROM_EMAIL}>",
+        "from": f"{clean(sender_name, 100)} <{FROM_EMAIL}>",
         "to": [to_email],
         "reply_to": FROM_EMAIL,
-        "subject": final_subject,
-        "text": html_to_text(final_body) if is_html else final_body,
+        "subject": rendered_subject,
+        "text": html_to_text(rendered_body) if is_html else rendered_body,
     }
     if is_html:
-        payload["html"] = final_body
-
+        payload["html"] = rendered_body
     req = urllib.request.Request(
-        "https://api.resend.com/emails",
-        data=json.dumps(payload).encode(),
-        headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"},
+        RESEND_ENDPOINT,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {RESEND_API_KEY}",
+            "Content-Type": "application/json",
+        },
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode())
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        try:
-            detail = e.read().decode()[:300]
-        except Exception:
-            detail = str(e)
-        raise Exception(f"Resend error {e.code}: {detail}")
+        raise RuntimeError(f"Resend delivery failed (HTTP {e.code}).")
+
+
+def send_via_gmail(gmail, password, sender_name, subject, body, is_html, r):
+    time.sleep(random.uniform(0.4, 0.9))
+    gmail_clean = gmail.strip().lower()
+    _, _, domain_part = gmail_clean.partition("@")
+    domain = domain_part or "gmail.com"
+    clean_pass = re.sub(r"\s+", "", str(password or ""))
+
+    msg = EmailMessage()
+    msg["Subject"] = clean(personalize(subject, r, is_html=False), 250)
+    msg["From"] = formataddr((clean(sender_name, 200), gmail_clean))
+    msg["To"] = r["email"]
+    msg["Reply-To"] = gmail_clean
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=domain)
+
+    content = append_ref_footer(
+        personalize(body, r, is_html=is_html),
+        is_html,
+        r["ref_code"],
+        body,
+    )
+    if is_html:
+        msg.set_content(html_to_text(content) or "Please view in an HTML-capable email client.")
+        msg.add_alternative(content, subtype="html")
+    else:
+        msg.set_content(content)
+
+    ctx = ssl.create_default_context()
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=SMTP_TIMEOUT) as smtp:
+        smtp.ehlo()
+        smtp.login(gmail_clean, clean_pass)
+        refused = smtp.send_message(msg, from_addr=gmail_clean, to_addrs=[r["email"]])
+        if refused:
+            raise smtplib.SMTPRecipientsRefused(refused)
+    return True
 
 
 @app.errorhandler(404)
 def not_found(e):
-    if request.path.startswith("/send-chunk") or request.path.startswith("/health"):
+    if request.path.startswith("/send-batch") or request.path.startswith("/health"):
         return jsonify({"success": False, "message": "Not found"}), 404
     return redirect(url_for("home"))
 
 
 @app.errorhandler(500)
 def server_error(e):
-    if request.path.startswith("/send-chunk") or request.path.startswith("/health"):
+    if request.path.startswith("/send-batch") or request.path.startswith("/health"):
         return jsonify({"success": False, "message": "Server error, please try again."}), 500
-    return render_template("login.html", error="Session expired. Please login again."), 500
+    return render_template("login.html", error="Something went wrong. Please login again."), 500
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -215,12 +295,29 @@ def home():
 
 @app.route("/health")
 def health():
-    mode = "Resend Custom Domain" if RESEND_API_KEY and FROM_EMAIL else "Gmail SMTP Mode"
-    return jsonify({"status": "ok", "mode": mode, "max_recipients": MAX_RECIPIENTS})
+    mode = "Resend" if (RESEND_API_KEY and FROM_EMAIL) else "Gmail SMTP"
+    return jsonify(
+        {
+            "status": "ok",
+            "mode": mode,
+            "max_recipients": MAX_RECIPIENTS,
+            "workers": MAX_WORKERS,
+        }
+    )
 
 
-@app.route("/send-chunk", methods=["POST"])
-def send_chunk():
+@app.route("/favicon.ico")
+def favicon():
+    return Response("", status=204)
+
+
+@app.route("/sw.js")
+def sw():
+    return Response("", mimetype="application/javascript")
+
+
+@app.route("/send-batch", methods=["POST"])
+def send_batch():
     if not logged_in():
         return jsonify({"success": False, "message": "Please log in again.", "login_required": True}), 401
 
@@ -230,70 +327,146 @@ def send_chunk():
 
     sender_name = clean(data.get("sender_name", ""))
     gmail = clean(data.get("gmail", ""), 254).lower()
-    password = re.sub(r"\s+", "", str(data.get("app_password", "")).strip())
+    password = str(data.get("password", "")).strip()
     subject = clean(data.get("subject", ""), 250)
-    body = str(data.get("body", ""))
-    is_html = data.get("is_html") is True
-    auto_ref = data.get("auto_ref", True) is True
-    incoming = data.get("recipients", [])
+    body = str(data.get("body", "")).strip()
+    is_html = bool(data.get("is_html", False))
+    consent = bool(data.get("consent", False))
+    raw_recipients = data.get("recipients", [])
+
     use_resend = bool(RESEND_API_KEY and FROM_EMAIL)
 
-    if not sender_name or not subject or not body.strip():
-        return error("Sender name, subject and body are required.")
-    if not use_resend and (not valid_email(gmail) or not gmail.endswith("@gmail.com") or len(password) != 16):
-        return error("Enter valid @gmail.com and 16-character App Password.")
-    if not isinstance(incoming, list):
+    if not consent:
+        return error("Please confirm recipient consent before sending.")
+    if not sender_name:
+        return error("Sender name is required.")
+    if not subject or not body:
+        return error("Subject and message body are required.")
+    if not use_resend and (not valid_email(gmail) or not gmail.endswith("@gmail.com") or not password):
+        return error("Enter valid @gmail.com and App Password, or setup Resend in Vercel.")
+    if len(body) > 100_000:
+        return error("Email body is too large.")
+    if not isinstance(raw_recipients, list):
         return error("Recipients must be a list.")
 
-    recipients, seen = [], set()
-    for item in incoming:
+    recipients, seen, invalid = [], set(), 0
+    for item in raw_recipients:
         r = normalize_recipient(item)
-        if r and r["email"] not in seen:
+        if not r:
+            invalid += 1
+        elif r["email"] not in seen:
             seen.add(r["email"])
             recipients.append(r)
 
     if not recipients:
         return error("No valid recipients found.")
     if len(recipients) > MAX_RECIPIENTS:
-        return error(f"Maximum {MAX_RECIPIENTS} unique recipients allowed.")
+        return error(f"Maximum {MAX_RECIPIENTS} unique recipients per batch.")
 
+    @stream_with_context
     def generate():
-        if use_resend:
-            for idx, r in enumerate(recipients):
-                try:
-                    send_via_resend(r["email"], sender_name, subject, body, is_html, r, auto_ref=auto_ref)
-                    yield event_line({"type": "progress", "recipient": r["email"], "ref": r["ref_code"], "result": "sent"})
-                except Exception as exc:
-                    yield event_line({"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]})
-                if idx < len(recipients) - 1:
-                    time.sleep(random.uniform(1.0, 1.6))
-        else:
-            ctx = ssl.create_default_context()
-            try:
-                with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=SMTP_TIMEOUT) as smtp:
-                    smtp.ehlo("gmail.com")
-                    smtp.login(gmail, password)
+        lock = threading.Lock()
+        total = len(recipients)
+        state = {"sent": 0, "failed": 0}
 
-                    for idx, r in enumerate(recipients):
-                        try:
-                            msg = build_message(gmail, sender_name, subject, body, is_html, r, auto_ref=auto_ref)
-                            refused = smtp.send_message(msg, from_addr=gmail, to_addrs=[r["email"]])
-                            if refused:
-                                raise smtplib.SMTPRecipientsRefused(refused)
-                            yield event_line({"type": "progress", "recipient": r["email"], "ref": r["ref_code"], "result": "sent"})
-                        except Exception as exc:
-                            yield event_line({"type": "progress", "recipient": r["email"], "result": "failed", "error": str(exc)[:200]})
+        yield event_line(
+            {
+                "type": "start",
+                "total": total,
+                "sent": 0,
+                "failed": 0,
+                "remaining": total,
+                "invalid_skipped": invalid,
+            }
+        )
+        try:
+            with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, total)) as pool:
+                if use_resend:
+                    jobs = {
+                        pool.submit(
+                            send_via_resend,
+                            r["email"],
+                            sender_name,
+                            subject,
+                            body,
+                            is_html,
+                            r,
+                        ): r
+                        for r in recipients
+                    }
+                else:
+                    jobs = {
+                        pool.submit(
+                            send_via_gmail,
+                            gmail,
+                            password,
+                            sender_name,
+                            subject,
+                            body,
+                            is_html,
+                            r,
+                        ): r
+                        for r in recipients
+                    }
 
-                        if idx < len(recipients) - 1:
-                            time.sleep(random.uniform(1.5, 2.5))
-            except Exception as exc:
-                yield event_line({"type": "error", "message": f"SMTP Auth/Connection Error: {str(exc)[:200]}"})
-                return
+                for future in as_completed(jobs):
+                    r = jobs[future]
+                    try:
+                        future.result()
+                        with lock:
+                            state["sent"] += 1
+                            sent_now = state["sent"]
+                            failed_now = state["failed"]
+                        item = {
+                            "type": "progress",
+                            "recipient": r["email"],
+                            "ref_code": r["ref_code"],
+                            "result": "sent",
+                        }
+                    except Exception as exc:
+                        with lock:
+                            state["failed"] += 1
+                            sent_now = state["sent"]
+                            failed_now = state["failed"]
+                        item = {
+                            "type": "progress",
+                            "recipient": r["email"],
+                            "ref_code": r["ref_code"],
+                            "result": "failed",
+                            "error": clean(str(exc), 200) or "Delivery failed.",
+                        }
 
-        yield event_line({"type": "chunk_done"})
+                    item.update(
+                        {
+                            "total": total,
+                            "sent": sent_now,
+                            "failed": failed_now,
+                            "remaining": max(0, total - sent_now - failed_now),
+                        }
+                    )
+                    yield event_line(item)
+        except Exception:
+            yield event_line({"type": "error", "message": "Batch processing error occurred."})
+            return
+
+        yield event_line(
+            {
+                "type": "complete",
+                "success": state["failed"] == 0,
+                "message": "Batch sending finished.",
+                "total": total,
+                "sent": state["sent"],
+                "failed": state["failed"],
+                "remaining": 0,
+            }
+        )
 
     resp = Response(generate(), content_type="application/x-ndjson; charset=utf-8")
     resp.headers["Cache-Control"] = "no-store, no-cache, no-transform"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Accel-Buffering"] = "no"
     return resp
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
