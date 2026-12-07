@@ -1,590 +1,472 @@
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>InboxFlow — 25-Batch Primary Inbox Console</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <style>
-    :root {
-      --bg: #f1f5f9;
-      --surface: #ffffff;
-      --border: #e2e8f0;
-      --text: #0f172a;
-      --muted: #64748b;
-      --primary: #2563eb;
-      --primary-hover: #1d4ed8;
-      --success: #059669;
-      --danger: #dc2626;
-      --warning: #d97706;
-      --radius: 14px;
+import os
+import re
+import ssl
+import json
+import hmac
+import html
+import time
+import uuid
+import smtplib
+import random
+import threading
+import urllib.request
+import urllib.error
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+from email.message import EmailMessage
+from email.utils import formataddr, make_msgid, formatdate
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from flask import (
+    Flask,
+    request,
+    render_template,
+    redirect,
+    url_for,
+    jsonify,
+    session,
+    Response,
+    stream_with_context,
+)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+app = Flask(
+    __name__,
+    template_folder=str(BASE_DIR / "templates"),
+    static_folder=str(BASE_DIR / "static"),
+    static_url_path="/static",
+)
+
+handler = app
+application = app
+
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip()
+LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "").strip()
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
+FROM_EMAIL = os.environ.get("FROM_EMAIL", "").strip()
+
+if len(SESSION_SECRET) < 32:
+    raise RuntimeError("Set SESSION_SECRET in Vercel to at least 32 characters.")
+if not LOGIN_PASSWORD:
+    raise RuntimeError("Set LOGIN_PASSWORD in Vercel.")
+
+app.secret_key = SESSION_SECRET
+app.config.update(
+    SESSION_COOKIE_SECURE=True,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+    MAX_CONTENT_LENGTH=1_000_000,
+)
+
+SMTP_HOST = "smtp.gmail.com"
+SMTP_PORT = 465
+SMTP_TIMEOUT = 25
+RESEND_ENDPOINT = "https://api.resend.com/emails"
+MAX_RECIPIENTS = 25
+MAX_WORKERS = 2
+EMAIL_RE = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"
+)
+SPINTAX_RE = re.compile(r"\{([^{}]+)\}")
+DANGEROUS_TAG_RE = re.compile(
+    r"(?is)<\s*(script|iframe|object|embed|form|input|button|textarea|select|meta|link|base)[^>]*>.*?<\s*/\s*\1\s*>|<\s*(script|iframe|object|embed|form|input|button|textarea|select|meta|link|base)[^>]*/?\s*>"
+)
+EVENT_ATTR_RE = re.compile(r"""(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""")
+JS_URI_RE = re.compile(r"""(?i)(href|src)\s*=\s*["']?\s*javascript:[^"'>\s]*["']?""")
+
+
+def clean(v, limit=250):
+    return str(v or "").replace("\r", " ").replace("\n", " ").strip()[:limit]
+
+
+def valid_email(v):
+    return isinstance(v, str) and len(v.strip()) <= 254 and bool(EMAIL_RE.fullmatch(v.strip()))
+
+
+def logged_in():
+    return session.get("authenticated") is True
+
+
+def error(msg, status=400):
+    return jsonify({"success": False, "message": msg}), status
+
+
+def event_line(d):
+    return json.dumps(d, ensure_ascii=False) + "\n"
+
+
+def generate_ref_code():
+    date_part = datetime.now(timezone.utc).strftime("%Y%m%d")
+    rand_part = uuid.uuid4().hex[:6].upper()
+    return f"REF-{date_part}-{rand_part}"
+
+
+def sanitize_html(raw_html):
+    cleaned = DANGEROUS_TAG_RE.sub("", str(raw_html or ""))
+    cleaned = EVENT_ATTR_RE.sub("", cleaned)
+    cleaned = JS_URI_RE.sub(r'\1="#"', cleaned)
+    return cleaned.strip()
+
+
+def html_to_text(v):
+    v = sanitize_html(v)
+    v = re.sub(r"(?i)<\s*br\s*/?\s*>", "\n", v)
+    v = re.sub(r"(?i)</\s*(p|div|li|h[1-6])\s*>", "\n", v)
+    v = re.sub(r"<[^>]*>", " ", v)
+    v = html.unescape(v)
+    v = re.sub(r"[ \t]+", " ", v)
+    v = re.sub(r"\n{3,}", "\n\n", v)
+    return v.strip()
+
+
+def apply_spintax(text):
+    result = str(text or "")
+    for _ in range(40):
+        match = SPINTAX_RE.search(result)
+        if not match:
+            break
+        choices = [c.strip() for c in match.group(1).split("|")]
+        picked = random.choice(choices) if choices else ""
+        result = result[: match.start()] + picked + result[match.end() :]
+    return result.replace("{", "").replace("}", "")
+
+
+def normalize_recipient(item):
+    if isinstance(item, str):
+        item = {"email": item}
+    if not isinstance(item, dict):
+        return None
+    addr = str(item.get("email", "")).strip().lower()
+    if not valid_email(addr):
+        return None
+    local_part, _, _ = addr.partition("@")
+    out = {
+        "email": addr,
+        "ref_code": generate_ref_code(),
     }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-      min-height: 100vh;
+    for k in ("name", "hi", "hello", "thanks"):
+        out[k] = clean(item.get(k, ""), 150)
+    if not out["name"]:
+        out["name"] = local_part
+    if not out["hi"]:
+        out["hi"] = "Hi"
+    if not out["hello"]:
+        out["hello"] = "Hello"
+    if not out["thanks"]:
+        out["thanks"] = "Thanks"
+    return out
+
+
+def personalize(v, r, is_html=False):
+    res = apply_spintax(str(v or ""))
+    for k in ("hi", "hello", "thanks", "name", "email", "ref_code"):
+        val = r.get(k, "")
+        if is_html and k in ("name", "hi", "hello", "thanks"):
+            val = html.escape(val)
+        res = res.replace("{{" + k + "}}", val)
+    return sanitize_html(res) if is_html else res
+
+
+def append_ref_footer(body, is_html, ref_code, raw_template):
+    if "{{ref_code}}" in str(raw_template or ""):
+        return body
+    safe_ref = html.escape(ref_code)
+    if is_html:
+        footer = (
+            f'<p style="margin-top:16px;color:#666666;font-size:12px;">'
+            f"Ref: {safe_ref}</p>"
+        )
+        if "</body>" in body.lower():
+            return re.sub(r"(?i)</body>", footer + "</body>", body, count=1)
+        return body + "\n" + footer
+    return f"{body.rstrip()}\n\nRef: {safe_ref}"
+
+
+def send_via_resend(to_email, sender_name, subject, body, is_html, r):
+    rendered_subject = clean(personalize(subject, r, is_html=False), 250)
+    rendered_body = append_ref_footer(
+        personalize(body, r, is_html=is_html),
+        is_html,
+        r["ref_code"],
+        body,
+    )
+    payload = {
+        "from": f"{clean(sender_name, 100)} <{FROM_EMAIL}>",
+        "to": [to_email],
+        "reply_to": FROM_EMAIL,
+        "subject": rendered_subject,
+        "text": html_to_text(rendered_body) if is_html else rendered_body,
     }
-    .topbar {
-      background: #0f172a;
-      color: #fff;
-      padding: 1rem 2rem;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      box-shadow: 0 2px 10px rgba(0,0,0,0.08);
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 0.65rem;
-      font-weight: 700;
-      font-size: 1.15rem;
-    }
-    .brand-badge {
-      background: #10b981;
-      color: #064e3b;
-      font-size: 0.7rem;
-      font-weight: 700;
-      padding: 0.15rem 0.55rem;
-      border-radius: 99px;
-      text-transform: uppercase;
-    }
-    .logout-btn {
-      background: rgba(255,255,255,0.1);
-      color: #f8fafc;
-      border: 1px solid rgba(255,255,255,0.2);
-      padding: 0.45rem 1rem;
-      border-radius: 8px;
-      font-size: 0.85rem;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .logout-btn:hover { background: #ef4444; border-color: #ef4444; }
+    if is_html:
+        payload["html"] = rendered_body
+    req = urllib.request.Request(
+        RESEND_ENDPOINT,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {RESEND_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Resend delivery failed (HTTP {e.code}).")
 
-    .container {
-      max-width: 1260px;
-      margin: 2rem auto;
-      padding: 0 1.25rem;
-      display: grid;
-      grid-template-columns: 1.35fr 1fr;
-      gap: 1.5rem;
-      align-items: start;
-    }
-    @media (max-width: 920px) { .container { grid-template-columns: 1fr; } }
 
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 1.75rem;
-      box-shadow: 0 4px 6px -1px rgba(15, 23, 42, 0.04);
-    }
-    .card-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 1.25rem;
-      padding-bottom: 0.9rem;
-      border-bottom: 1px solid var(--border);
-    }
-    .card-header h2 { font-size: 1.15rem; font-weight: 700; }
-    .card-header p { font-size: 0.85rem; color: var(--muted); }
+def send_via_gmail(gmail, password, sender_name, subject, body, is_html, r):
+    time.sleep(random.uniform(0.4, 0.9))
+    gmail_clean = gmail.strip().lower()
+    _, _, domain_part = gmail_clean.partition("@")
+    domain = domain_part or "gmail.com"
+    clean_pass = re.sub(r"\s+", "", str(password or ""))
 
-    .grid-2 {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 1rem;
-      margin-bottom: 1rem;
-    }
-    @media (max-width: 600px) { .grid-2 { grid-template-columns: 1fr; } }
+    msg = EmailMessage()
+    msg["Subject"] = clean(personalize(subject, r, is_html=False), 250)
+    msg["From"] = formataddr((clean(sender_name, 200), gmail_clean))
+    msg["To"] = r["email"]
+    msg["Reply-To"] = gmail_clean
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=domain)
 
-    .field { margin-bottom: 1rem; }
-    .field label {
-      display: block;
-      font-size: 0.85rem;
-      font-weight: 600;
-      margin-bottom: 0.4rem;
-      color: #334155;
-    }
-    input[type="text"], input[type="email"], input[type="password"], textarea {
-      width: 100%;
-      padding: 0.7rem 0.9rem;
-      border: 1px solid #cbd5e1;
-      border-radius: 10px;
-      font-family: inherit;
-      font-size: 0.95rem;
-      color: var(--text);
-      background: #f8fafc;
-    }
-    input:focus, textarea:focus {
-      outline: none;
-      background: #fff;
-      border-color: var(--primary);
-      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
-    }
-    textarea { resize: vertical; line-height: 1.55; }
+    content = append_ref_footer(
+        personalize(body, r, is_html=is_html),
+        is_html,
+        r["ref_code"],
+        body,
+    )
+    if is_html:
+        msg.set_content(html_to_text(content) or "Please view in an HTML-capable email client.")
+        msg.add_alternative(content, subtype="html")
+    else:
+        msg.set_content(content)
 
-    .toolbar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 0.45rem;
-    }
-    .mode-pills {
-      display: inline-flex;
-      background: #e2e8f0;
-      padding: 3px;
-      border-radius: 8px;
-    }
-    .mode-btn {
-      border: none;
-      background: transparent;
-      padding: 0.3rem 0.75rem;
-      font-size: 0.8rem;
-      font-weight: 600;
-      border-radius: 6px;
-      cursor: pointer;
-      color: #475569;
-    }
-    .mode-btn.active {
-      background: #fff;
-      color: var(--primary);
-      box-shadow: 0 1px 3px rgba(0,0,0,0.1);
-    }
+    ctx = ssl.create_default_context()
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=SMTP_TIMEOUT) as smtp:
+        smtp.ehlo()
+        smtp.login(gmail_clean, clean_pass)
+        refused = smtp.send_message(msg, from_addr=gmail_clean, to_addrs=[r["email"]])
+        if refused:
+            raise smtplib.SMTPRecipientsRefused(refused)
+    return True
 
-    .tip-box {
-      background: #f0fdf4;
-      border: 1px solid #bbf7d0;
-      border-radius: 10px;
-      padding: 0.75rem 1rem;
-      font-size: 0.82rem;
-      color: #166534;
-      margin-bottom: 1rem;
-    }
-    .warn-box {
-      display: none;
-      background: #fffbeb;
-      border: 1px solid #fde68a;
-      border-left: 4px solid #f59e0b;
-      border-radius: 10px;
-      padding: 0.75rem 1rem;
-      font-size: 0.83rem;
-      color: #92400e;
-      margin-bottom: 1rem;
-    }
 
-    .consent {
-      display: flex;
-      align-items: center;
-      gap: 0.6rem;
-      font-size: 0.85rem;
-      color: #334155;
-      margin: 0.65rem 0;
-      cursor: pointer;
-    }
-    .consent input { width: 16px; height: 16px; accent-color: var(--primary); }
+@app.errorhandler(404)
+def not_found(e):
+    if request.path.startswith("/send-batch") or request.path.startswith("/health"):
+        return jsonify({"success": False, "message": "Not found"}), 404
+    return redirect(url_for("home"))
 
-    .btn-row { display: flex; gap: 0.75rem; margin-top: 1rem; }
-    .btn {
-      flex: 1;
-      padding: 0.8rem 1.25rem;
-      border: none;
-      border-radius: 10px;
-      font-family: inherit;
-      font-size: 0.95rem;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .btn-primary { background: var(--primary); color: #fff; }
-    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
-    .btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
-    .btn-stop { background: #fee2e2; color: var(--danger); flex: 0.45; }
-    .btn-stop:hover:not(:disabled) { background: #fecaca; }
-    .btn-stop:disabled { opacity: 0.5; cursor: not-allowed; }
 
-    .right-stack { display: flex; flex-direction: column; gap: 1.5rem; }
-    .pill {
-      background: #e0e7ff;
-      color: #3730a3;
-      padding: 0.25rem 0.7rem;
-      border-radius: 99px;
-      font-size: 0.78rem;
-      font-weight: 700;
-    }
-    .stats {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 0.65rem;
-      margin-bottom: 1rem;
-    }
-    .stat-box {
-      background: #f8fafc;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 0.75rem 0.5rem;
-      text-align: center;
-    }
-    .stat-box span { display: block; font-size: 0.7rem; font-weight: 700; color: var(--muted); }
-    .stat-box strong { font-size: 1.35rem; font-weight: 700; }
-    .c-green { color: var(--success); }
-    .c-red { color: var(--danger); }
-    .c-amber { color: var(--warning); }
+@app.errorhandler(500)
+def server_error(e):
+    if request.path.startswith("/send-batch") or request.path.startswith("/health"):
+        return jsonify({"success": False, "message": "Server error, please try again."}), 500
+    return render_template("login.html", error="Something went wrong. Please login again."), 500
 
-    .progress-bg {
-      height: 8px;
-      background: #e2e8f0;
-      border-radius: 99px;
-      overflow: hidden;
-      margin-bottom: 1rem;
-    }
-    .progress-fill {
-      height: 100%;
-      width: 0%;
-      background: linear-gradient(90deg, #2563eb, #10b981);
-      transition: width 0.2s ease;
-    }
-    .status-line {
-      font-size: 0.85rem;
-      font-weight: 600;
-      color: var(--primary);
-      margin-bottom: 0.75rem;
-    }
-    .log-box {
-      background: #0f172a;
-      color: #e2e8f0;
-      border-radius: 10px;
-      padding: 0.85rem;
-      height: 190px;
-      overflow-y: auto;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.8rem;
-    }
-    .log-item { padding: 0.25rem 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
-    .log-item.sent { color: #34d399; }
-    .log-item.failed { color: #f87171; }
-  </style>
-</head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      <span>✉️ InboxFlow</span>
-      <span class="brand-badge">Unique Ref Anti-Spam</span>
-    </div>
-    <form action="{{ url_for('logout') }}" method="post">
-      <button class="logout-btn" type="submit">Log out</button>
-    </form>
-  </header>
 
-  <main class="container">
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h2>Compose 1-on-1 Message</h2>
-          <p>Auto-generates a unique Reference Code per email to prevent duplicate-hash spam filtering.</p>
-        </div>
-      </div>
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if logged_in():
+        return redirect(url_for("home"))
+    if request.method == "GET":
+        return render_template("login.html", error=None)
+    if not hmac.compare_digest(str(request.form.get("password", "")), LOGIN_PASSWORD):
+        return render_template("login.html", error="Incorrect password."), 401
+    session.clear()
+    session.permanent = True
+    session["authenticated"] = True
+    return redirect(url_for("home"))
 
-      <form id="sendForm">
-        <div class="grid-2">
-          <div class="field">
-            <label for="senderName">Sender Name</label>
-            <input id="senderName" type="text" required placeholder="e.g. Rahul Sharma">
-          </div>
-          <div class="field">
-            <label for="gmail">Your Gmail Address</label>
-            <input id="gmail" type="email" required placeholder="you@gmail.com">
-          </div>
-          <div class="field">
-            <label for="appPassword">Gmail App Password (16-Digit)</label>
-            <input id="appPassword" type="password" required autocomplete="new-password" placeholder="xxxx xxxx xxxx xxxx">
-          </div>
-          <div class="field">
-            <label for="subject">Subject Line (Spintax Enabled)</label>
-            <input id="subject" type="text" required maxlength="250" placeholder="{Quick question|Quick note|Site overview}">
-          </div>
-        </div>
 
-        <div class="field">
-          <div class="toolbar">
-            <label for="body">Message Content</label>
-            <div class="mode-pills">
-              <button type="button" id="textModeBtn" class="mode-btn active">Pure Plain Text</button>
-              <button type="button" id="htmlModeBtn" class="mode-btn">HTML</button>
-            </div>
-          </div>
-          <textarea id="body" rows="8" required placeholder="{% raw %}{Hi|Hello|Hey} {{name}},{% endraw %}&#10;&#10;Write a short, conversational message here. A unique reference code will be automatically attached so every recipient gets a distinct message."></textarea>
-          <input id="isHtml" type="checkbox" hidden>
-        </div>
+@app.route("/logout", methods=["GET", "POST"])
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
 
-        <div class="tip-box">
-          {% raw %}<strong>Anti-Spam Protection Active:</strong> Use <code>{Hi|Hello|Hey} {{name}}</code> or <code>{{ref_code}}</code> anywhere in your text. If omitted, a unique <code>Ref: #XXXXX-XX</code> is automatically added at the bottom of every email.{% endraw %}
-        </div>
 
-        <div id="spamWarning" class="warn-box">
-          <strong>⚠️ Spam Filter Alert:</strong> <span id="spamWarningText"></span>
-        </div>
+@app.route("/")
+def home():
+    if not logged_in():
+        return redirect(url_for("login"))
+    return render_template("index.html")
 
-        <label class="consent">
-          <input id="autoRef" type="checkbox" checked>
-          <span>Automatically attach unique Reference Code (<code>Ref: #XXXXX</code>) to each email</span>
-        </label>
 
-        <label class="consent">
-          <input id="consent" type="checkbox" required>
-          <span>I confirm these recipients opted in to receive this message.</span>
-        </label>
+@app.route("/health")
+def health():
+    mode = "Resend" if (RESEND_API_KEY and FROM_EMAIL) else "Gmail SMTP"
+    return jsonify(
+        {
+            "status": "ok",
+            "mode": mode,
+            "max_recipients": MAX_RECIPIENTS,
+            "workers": MAX_WORKERS,
+        }
+    )
 
-        <div class="status-line" id="status">Ready to dispatch up to 25 emails.</div>
 
-        <div class="btn-row">
-          <button id="sendBtn" class="btn btn-primary" type="submit">Send All (Up to 25)</button>
-          <button id="stopBtn" class="btn btn-stop" type="button" disabled>Stop</button>
-        </div>
-      </form>
-    </section>
+@app.route("/favicon.ico")
+def favicon():
+    return Response("", status=204)
 
-    <div class="right-stack">
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <h2>Recipients (Max 25)</h2>
-            <p>Paste up to 25 emails (comma or line separated).</p>
-          </div>
-          <span id="recipientCount" class="pill">0 / 25</span>
-        </div>
-        <div class="field" style="margin-bottom:0;">
-          <textarea id="recipients" rows="6" required placeholder="client1@gmail.com&#10;client2@company.com" style="font-family: monospace; font-size: 0.88rem;"></textarea>
-        </div>
-      </section>
 
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <h2>Live Delivery Monitor</h2>
-            <p>Unique Ref ID + Safe Human Pacing stream</p>
-          </div>
-          <span id="statePill" class="pill">Idle</span>
-        </div>
+@app.route("/sw.js")
+def sw():
+    return Response("", mimetype="application/javascript")
 
-        <div class="stats">
-          <div class="stat-box"><span>TOTAL</span><strong id="total">0</strong></div>
-          <div class="stat-box"><span>SENT</span><strong id="sent" class="c-green">0</strong></div>
-          <div class="stat-box"><span>FAILED</span><strong id="failed" class="c-red">0</strong></div>
-          <div class="stat-box"><span>LEFT</span><strong id="remaining" class="c-amber">0</strong></div>
-        </div>
 
-        <div class="progress-bg">
-          <div id="progressBar" class="progress-fill"></div>
-        </div>
+@app.route("/send-batch", methods=["POST"])
+def send_batch():
+    if not logged_in():
+        return jsonify({"success": False, "message": "Please log in again.", "login_required": True}), 401
 
-        <div id="log" class="log-box" aria-live="polite">
-          <div class="log-item">Waiting for batch start...</div>
-        </div>
-      </section>
-    </div>
-  </main>
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error("Invalid JSON request.")
 
-  <script>
-  (() => {
-    const $ = id => document.getElementById(id);
-    let controller = null;
-    let stopRequested = false;
+    sender_name = clean(data.get("sender_name", ""))
+    gmail = clean(data.get("gmail", ""), 254).lower()
+    password = str(data.get("password", "")).strip()
+    subject = clean(data.get("subject", ""), 250)
+    body = str(data.get("body", "")).strip()
+    is_html = bool(data.get("is_html", False))
+    consent = bool(data.get("consent", False))
+    raw_recipients = data.get("recipients", [])
 
-    const SPAM_WORDS = /\b(free|buy now|100%|discount|urgent|guaranteed|winner|click here|act now|limited time|risk-free|lottery|prize)\b/i;
+    use_resend = bool(RESEND_API_KEY and FROM_EMAIL)
 
-    function checkSpamTriggers() {
-      const text = $("subject").value + " " + $("body").value;
-      const wordMatch = text.match(SPAM_WORDS);
-      const hasUrl = /https?:\/\/|www\./i.test(text);
+    if not consent:
+        return error("Please confirm recipient consent before sending.")
+    if not sender_name:
+        return error("Sender name is required.")
+    if not subject or not body:
+        return error("Subject and message body are required.")
+    if not use_resend and (not valid_email(gmail) or not gmail.endswith("@gmail.com") or not password):
+        return error("Enter valid @gmail.com and App Password, or setup Resend in Vercel.")
+    if len(body) > 100_000:
+        return error("Email body is too large.")
+    if not isinstance(raw_recipients, list):
+        return error("Recipients must be a list.")
 
-      if (hasUrl) {
-        $("spamWarning").style.display = "block";
-        $("spamWarningText").textContent = "Links (http/www) on first-time cold emails often trigger Gmail's Spam filter. Ask permission before sending links.";
-      } else if (wordMatch) {
-        $("spamWarning").style.display = "block";
-        $("spamWarningText").textContent = `Avoid "${wordMatch[0]}" — promotional words push emails into Spam.`;
-      } else {
-        $("spamWarning").style.display = "none";
-      }
-    }
+    recipients, seen, invalid = [], set(), 0
+    for item in raw_recipients:
+        r = normalize_recipient(item)
+        if not r:
+            invalid += 1
+        elif r["email"] not in seen:
+            seen.add(r["email"])
+            recipients.append(r)
 
-    $("subject").addEventListener("input", checkSpamTriggers);
-    $("body").addEventListener("input", checkSpamTriggers);
+    if not recipients:
+        return error("No valid recipients found.")
+    if len(recipients) > MAX_RECIPIENTS:
+        return error(f"Maximum {MAX_RECIPIENTS} unique recipients per batch.")
 
-    function setMode(isHtml) {
-      $("isHtml").checked = isHtml;
-      $("htmlModeBtn").classList.toggle("active", isHtml);
-      $("textModeBtn").classList.toggle("active", !isHtml);
-    }
-    $("textModeBtn").addEventListener("click", () => setMode(false));
-    $("htmlModeBtn").addEventListener("click", () => setMode(true));
+    @stream_with_context
+    def generate():
+        lock = threading.Lock()
+        total = len(recipients)
+        state = {"sent": 0, "failed": 0}
 
-    function parseRecipientEmails() {
-      const raw = $("recipients").value.split(/[\n,;]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
-      return [...new Set(raw)];
-    }
-
-    $("recipients").addEventListener("input", () => {
-      const count = parseRecipientEmails().length;
-      $("recipientCount").textContent = `${count} / 25`;
-    });
-
-    function logLine(message, kind = "") {
-      const div = document.createElement("div");
-      div.className = "log-item " + kind;
-      div.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
-      $("log").prepend(div);
-    }
-
-    function updateStats(total, sent, failed) {
-      $("total").textContent = total;
-      $("sent").textContent = sent;
-      $("failed").textContent = failed;
-      $("remaining").textContent = Math.max(0, total - sent - failed);
-      $("progressBar").style.width = (total ? Math.min(100, ((sent + failed) / total) * 100) : 0) + "%";
-    }
-
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-    $("sendForm").addEventListener("submit", async ev => {
-      ev.preventDefault();
-      if (controller) return;
-
-      const gmail = $("gmail").value.trim();
-      const appPassClean = $("appPassword").value.replace(/\s+/g, "");
-      const allRecipients = parseRecipientEmails();
-      $("recipientCount").textContent = `${allRecipients.length} / 25`;
-
-      if (!gmail.toLowerCase().endsWith("@gmail.com")) {
-        $("status").textContent = "Enter a valid @gmail.com address.";
-        return;
-      }
-      if (appPassClean.length !== 16) {
-        $("status").textContent = "App Password must be exactly 16 characters.";
-        return;
-      }
-      if (!allRecipients.length || allRecipients.length > 25) {
-        $("status").textContent = "Enter between 1 and 25 unique recipients.";
-        return;
-      }
-
-      stopRequested = false;
-      $("sendBtn").disabled = true;
-      $("stopBtn").disabled = false;
-      $("log").replaceChildren();
-      $("statePill").textContent = "Sending";
-
-      const total = allRecipients.length;
-      let sent = 0, failed = 0;
-      updateStats(total, 0, 0);
-      logLine(`Started Inbox-safe batch with unique Reference Codes for ${total} recipient(s).`);
-
-      const CHUNK_SIZE = 3;
-      for (let i = 0; i < total; i += CHUNK_SIZE) {
-        if (stopRequested) break;
-
-        const chunk = allRecipients.slice(i, i + CHUNK_SIZE);
-        $("status").textContent = `Sending emails ${i + 1} to ${Math.min(i + CHUNK_SIZE, total)} of ${total}...`;
-        controller = new AbortController();
-
-        try {
-          const response = await fetch("/send-chunk", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            signal: controller.signal,
-            body: JSON.stringify({
-              sender_name: $("senderName").value.trim(),
-              gmail,
-              app_password: appPassClean,
-              subject: $("subject").value.trim(),
-              body: $("body").value,
-              is_html: $("isHtml").checked,
-              auto_ref: $("autoRef").checked,
-              recipients: chunk
-            })
-          });
-
-          if (!response.ok) {
-            let message = `Error (${response.status})`;
-            try {
-              const d = await response.json();
-              message = d.message || d.error || message;
-            } catch {}
-            throw new Error(message);
-          }
-
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = "";
-
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const rows = buffer.split("\n");
-            buffer = rows.pop();
-            for (const row of rows) {
-              if (!row.trim()) continue;
-              try {
-                const e = JSON.parse(row);
-                if (e.type === "progress") {
-                  if (e.result === "sent") {
-                    sent++;
-                    logLine(`DELIVERED -> ${e.recipient} [Ref: ${e.ref}]`, "sent");
-                  } else {
-                    failed++;
-                    logLine(`FAILED -> ${e.recipient} (${e.error || "Error"})`, "failed");
-                  }
-                  updateStats(total, sent, failed);
-                } else if (e.type === "error") {
-                  throw new Error(e.message);
-                }
-              } catch (err) {
-                if (err.message) throw err;
-              }
+        yield event_line(
+            {
+                "type": "start",
+                "total": total,
+                "sent": 0,
+                "failed": 0,
+                "remaining": total,
+                "invalid_skipped": invalid,
             }
-          }
-        } catch (err) {
-          if (err.name === "AbortError" || stopRequested) {
-            logLine("Batch stopped by user.", "failed");
-            $("status").textContent = "Stopped by user.";
-            $("statePill").textContent = "Stopped";
-          } else {
-            logLine(`Batch error: ${err.message}`, "failed");
-            $("status").textContent = err.message;
-            $("statePill").textContent = "Error";
-          }
-          break;
-        } finally {
-          controller = null;
-        }
+        )
+        try:
+            with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, total)) as pool:
+                if use_resend:
+                    jobs = {
+                        pool.submit(
+                            send_via_resend,
+                            r["email"],
+                            sender_name,
+                            subject,
+                            body,
+                            is_html,
+                            r,
+                        ): r
+                        for r in recipients
+                    }
+                else:
+                    jobs = {
+                        pool.submit(
+                            send_via_gmail,
+                            gmail,
+                            password,
+                            sender_name,
+                            subject,
+                            body,
+                            is_html,
+                            r,
+                        ): r
+                        for r in recipients
+                    }
 
-        if (i + CHUNK_SIZE < total && !stopRequested) {
-          await sleep(1800);
-        }
-      }
+                for future in as_completed(jobs):
+                    r = jobs[future]
+                    try:
+                        future.result()
+                        with lock:
+                            state["sent"] += 1
+                            sent_now = state["sent"]
+                            failed_now = state["failed"]
+                        item = {
+                            "type": "progress",
+                            "recipient": r["email"],
+                            "ref_code": r["ref_code"],
+                            "result": "sent",
+                        }
+                    except Exception as exc:
+                        with lock:
+                            state["failed"] += 1
+                            sent_now = state["sent"]
+                            failed_now = state["failed"]
+                        item = {
+                            "type": "progress",
+                            "recipient": r["email"],
+                            "ref_code": r["ref_code"],
+                            "result": "failed",
+                            "error": clean(str(exc), 200) or "Delivery failed.",
+                        }
 
-      if (!stopRequested && $("statePill").textContent !== "Error") {
-        $("statePill").textContent = "Done";
-        $("status").textContent = `Completed: ${sent} delivered to Inbox, ${failed} failed.`;
-        logLine($("status").textContent, failed ? "failed" : "sent");
-      }
+                    item.update(
+                        {
+                            "total": total,
+                            "sent": sent_now,
+                            "failed": failed_now,
+                            "remaining": max(0, total - sent_now - failed_now),
+                        }
+                    )
+                    yield event_line(item)
+        except Exception:
+            yield event_line({"type": "error", "message": "Batch processing error occurred."})
+            return
 
-      $("sendBtn").disabled = false;
-      $("stopBtn").disabled = true;
-    });
+        yield event_line(
+            {
+                "type": "complete",
+                "success": state["failed"] == 0,
+                "message": "Batch sending finished.",
+                "total": total,
+                "sent": state["sent"],
+                "failed": state["failed"],
+                "remaining": 0,
+            }
+        )
 
-    $("stopBtn").addEventListener("click", () => {
-      stopRequested = true;
-      if (controller) controller.abort();
-      $("stopBtn").disabled = true;
-    });
-  })();
-  </script>
-</body>
-</html>
+    resp = Response(generate(), content_type="application/x-ndjson; charset=utf-8")
+    resp.headers["Cache-Control"] = "no-store, no-cache, no-transform"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Accel-Buffering"] = "no"
+    return resp
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
